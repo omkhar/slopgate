@@ -145,9 +145,12 @@ def measure(root):
     logic = {}  # code file -> [(line number, stripped line)] without comments and imports
     defined = []  # (name, file)
     uses = collections.Counter()  # how often each word occurs outside tests and docs
+    deps = set()
     for name, kind, lines in tracked(root):
         if kind != "test":
-            items["dependencies"] += [f"{name}: {dep}" for dep in sorted(dependencies(name, lines))]
+            # An action is one dependency however many workflows use it.
+            # A package counts once for each manifest that names it.
+            deps.update(dep if dep.startswith("action:") else f"{name}: {dep}" for dep in dependencies(name, lines))
         for line in lines:
             where = f"{name}: {line.strip()}"
             if SUPPRESSION.search(line):
@@ -164,6 +167,7 @@ def measure(root):
                 decorated = number and lines[number - 1].lstrip().startswith("@")  # a framework registers it
                 if (match := DEFINITION.match(line)) and not decorated:
                     defined.append((match.group(1) or match.group(2), name))
+    items["dependencies"] = list(deps)
     items["orphan_definitions"] = [
         f"{name}: {symbol}" for symbol, name in defined if uses[symbol] == 1 and not CALLED_BY_RUNTIME.match(symbol)
     ]

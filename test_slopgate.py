@@ -134,6 +134,23 @@ class GateEval(Repo):
             self.assertEqual(subprocess.run([sys.executable, script, *args], capture_output=True).returncode, 64)
 
 
+class Actions(Repo):
+    WORKFLOW = "jobs:\n  a:\n    steps:\n      - uses: actions/checkout@abc\n"
+
+    def worse(self, files):
+        base = self.measure({**BASE, ".github/workflows/ci.yml": self.WORKFLOW})
+        commit(self.root, files, "change")
+        head = slopgate.measure(self.root)
+        return sorted(set(head["dependencies"]) - set(base["dependencies"]))
+
+    def test_an_action_reused_in_a_second_workflow_is_not_new(self):
+        self.assertEqual(self.worse({".github/workflows/release.yml": self.WORKFLOW}), [])
+
+    def test_an_action_that_no_workflow_used_is_new(self):
+        other = self.WORKFLOW.replace("actions/checkout", "sigstore/cosign-installer")
+        self.assertEqual(self.worse({".github/workflows/release.yml": other}), ["action:sigstore/cosign-installer"])
+
+
 class Suppressions(unittest.TestCase):
     def test_forms(self):
         for text in (
