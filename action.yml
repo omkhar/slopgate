@@ -1,0 +1,10 @@
+name: slopgate
+description: Refuses a pull request that adds slop. Check out the repository with fetch-depth 0 first.
+runs:
+  using: composite
+  steps:
+    - name: Compare the pull request with its base
+      shell: bash
+      env:
+        SLOPGATE_BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+      run: python3 "${GITHUB_ACTION_PATH}/slopgate.py" ci
