@@ -77,7 +77,8 @@ fn deadcode(tool: &Path, root: &Path, files: &[Tracked]) -> Option<Vec<Item>> {
 /// Definitions that no Python file outside the tests uses.
 fn vulture(tool: &Path, root: &Path, files: &[Tracked]) -> Option<Vec<Item>> {
     let mut command = Command::new(tool);
-    command.args(code(files, ".py").map(|file| &file.name)).current_dir(root);
+    // After "--" a file name that starts with a dash is not read as an option.
+    command.arg("--").args(code(files, ".py").map(|file| &file.name)).current_dir(root);
     // vulture exits with 3 when it finds dead code.
     let text = output(&mut command, &[0, 3])?;
     let hits = text.lines().filter_map(|line| VULTURE_LINE.captures(line));

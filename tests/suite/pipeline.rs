@@ -68,6 +68,10 @@ fn trailers() {
         ("Slopgate-Allow: because todo_markers", 1, false),
         ("Slopgate-Allow:", 1, false),
         ("Fixes: todo_markers", 1, false),
+        ("Slopgate-Allow: dependencies todo_markers are both needed", 1, false),
+        ("Slopgate-Allow: dependencies, todo_markers, see the issue", 0, false),
+        ("Slopgate-Allow: dependencies , todo_markers for the port", 1, false),
+        ("Slopgate-Allow: , todo_markers for the port", 0, false),
     ];
     for (trailer, expected, without_reason) in cases {
         let repo = base();
@@ -170,17 +174,49 @@ fn an_analyser_replaces_the_name_matching_for_its_language() {
 }
 
 #[test]
-fn an_analyser_runs_in_each_module_that_has_code() {
+fn deadcode_runs_without_cgo_in_each_module_that_has_code() {
     let repo =
         Repo::new(&[("engine/go.mod", "module x\n"), ("engine/a.go", "package a\n"), ("tools/go.mod", "module t\n")]);
-    let tool = repo
-        .write(".git/deadcode", "#!/bin/sh\necho \"$(basename \"$PWD\").go:1:1: unreachable func: $CGO_ENABLED\"\n");
-    repo.git(&["update-index", "--refresh"]);
-    std::fs::set_permissions(&tool, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-        .expect("the tool is executable");
+    let tool =
+        repo.script("deadcode", "echo \"a.go:1:1: unreachable func: in-$(basename \"$PWD\")-cgo-$CGO_ENABLED-$1\"");
     let head = measure(&repo.root, &Tools { deadcode: Some(tool), vulture: None }).expect("the checkout is measured");
-    assert_eq!(keys(&head, "orphan_definitions"), [] as [&str; 0], "engine.go is not a tracked file");
+    assert_eq!(keys(&head, "orphan_definitions"), ["engine/a.go: in-engine-cgo-0-./..."]);
     assert!(head.failed_tools.is_empty());
+}
+
+#[test]
+fn a_file_name_is_not_read_as_an_option() {
+    let repo = Repo::new(&[("--exclude=a.py", "x = 1\n"), ("a.py", "x = 1\n")]);
+    let tool = repo.script("vulture", "echo \"$3:1: unused function 'after_$1'\"");
+    let head = measure(&repo.root, &Tools { deadcode: None, vulture: Some(tool) }).expect("the checkout is measured");
+    assert_eq!(keys(&head, "orphan_definitions"), ["a.py: after_--"]);
+}
+
+#[test]
+fn an_analyser_that_fails_on_the_pull_request_alone_fails_the_gate() {
+    let repo = Repo::new(GO);
+    repo.commit(&[("broken.py", "def (:\n")], "a file that the analyser cannot read");
+    let tool = path_text(&repo.script("vulture", "[ ! -f broken.py ]"));
+    let env = [
+        ("SLOPGATE_BASE", repo.base_sha.as_str()),
+        ("GITHUB_EVENT_NAME", "pull_request"),
+        ("SLOPGATE_VULTURE", tool.as_str()),
+    ];
+    let out = repo.run(&["ci"], &env);
+    assert_eq!(code(&out), 70, "{}", stdout(&out));
+    assert!(stderr(&out).contains("`vulture` ran on the base and fails on the pull request"), "{}", stderr(&out));
+    assert!(repo.git(&["worktree", "list"]).lines().count() == 1, "the checkout of the base is removed");
+}
+
+#[test]
+fn a_control_character_in_a_line_cannot_forge_a_workflow_command() {
+    let repo = base();
+    repo.commit(&[("a.py", "# TODO x\r::error file=a.py::FORGED\u{1b}[31m\n")], "change");
+    let out = stdout(&repo.ci(&repo.base_sha, "pull_request"));
+    assert!(out.contains("- `todo_markers` a.py: # TODO x ::error file=a.py::FORGED [31m\n"), "{out:?}");
+    assert!(!out.contains(['\r', '\u{1b}']));
+    let summary = std::fs::read_to_string(repo.summary()).expect("the summary is written");
+    assert!(!summary.contains(['\r', '\u{1b}']));
 }
 
 #[test]

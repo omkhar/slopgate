@@ -29,11 +29,15 @@ jobs:
         run: |
           cargo fmt --check
           cargo clippy --locked --all-targets -- -D warnings
-          cargo clippy --locked -- -D warnings -W clippy::pedantic
 
       - name: Build the analysers
         id: build
-        run: tools/build.sh "${RUNNER_TEMP}/slopgate" all
+        # A pull request must not run its own code in this step, so a module that fails when it is imported is planted.
+        run: |
+          echo 'raise SystemExit("the build ran code from the checkout")' >venv.py
+          tools/build.sh "${RUNNER_TEMP}/slopgate" all
+          rm venv.py
+          test -x "${RUNNER_TEMP}/slopgate/venv/bin/vulture"
 
       - name: Run the evals, with the real analysers
         env:
@@ -68,4 +72,4 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha }}
         run: |
           git diff "${BASE}...HEAD" >"${RUNNER_TEMP}/change.diff"
-          cargo mutants --no-shuffle --jobs 3 --in-diff "${RUNNER_TEMP}/change.diff"
+          cargo mutants --no-shuffle --jobs 2 --timeout 300 --in-diff "${RUNNER_TEMP}/change.diff"

@@ -86,14 +86,18 @@ fn allowed_by_trailers(root: &Path, span: &str) -> Result<(BTreeSet<String>, boo
     let mut allowed = BTreeSet::new();
     let mut without_reason = false;
     for line in git(root, &["log", "--format=%(trailers:key=Slopgate-Allow,valueonly)", span])?.lines() {
-        let lower = line.to_lowercase();
-        let mut words = lower.split(|c: char| c == ',' || c.is_whitespace()).filter(|word| !word.is_empty()).peekable();
-        // The metrics come first, then the reason.
-        let mut metrics = Vec::new();
-        while let Some(metric) = words.next_if(|word| GATED.contains(word)) {
-            metrics.push(metric.to_owned());
+        // The metrics come first, with a comma between them, then the reason.
+        let (mut metrics, mut listing, mut reason) = (Vec::new(), true, false);
+        for word in line.to_lowercase().split_whitespace() {
+            let names: Vec<&str> = word.split(',').filter(|name| !name.is_empty()).collect();
+            if !listing || !names.iter().all(|name| GATED.contains(name)) {
+                reason = true;
+                break;
+            }
+            metrics.extend(names.into_iter().map(str::to_owned));
+            listing = word.ends_with(',');
         }
-        if words.peek().is_some() {
+        if reason {
             allowed.extend(metrics);
         } else {
             without_reason |= !metrics.is_empty();
@@ -133,6 +137,13 @@ fn measure_both(root: &Path, base: &Path, mut tools: Tools) -> Result<(Measured,
         failed.dedup();
         if failed.is_empty() {
             return Ok((before, after, left_out));
+        }
+        // A pull request that an analyser cannot read may not fall back to the weaker matching by name.
+        if let Some(tool) = after.failed_tools.iter().find(|tool| !before.failed_tools.contains(tool)) {
+            return Err(format!(
+                "`{tool}` ran on the base and fails on the pull request; make the code readable for it"
+            )
+            .into());
         }
         tools = tools.without(&failed);
         left_out.extend(failed);

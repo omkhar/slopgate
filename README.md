@@ -16,12 +16,14 @@ Each gated metric is a list of items. Fewer items is better.
 | `dependencies` | A direct dependency, counted for each manifest that declares it: `go.mod` (not `// indirect`), `package.json` (all four dependency maps), `Cargo.toml`, `pyproject.toml` (`dependencies`, optional dependencies, `[dependency-groups]`, `[build-system].requires`), `requirements*.txt`, `requirements*.in`, `constraints*.txt`, `requirements/*.txt`. An action counts one time for the repository. Manifests in test paths and manifests that do not parse count nothing. |
 | `duplicate_lines` | A line in a block of 6 or more lines that occurs in two files, or twice in one file without overlap. A copy with other names and other literals also counts when the block has structure: at least 5 different line shapes and 24 tokens. Tests, comments, imports and lone brackets do not count. |
 | `orphan_definitions` | A function or class that nothing outside the tests uses. For Go, `deadcode` finds them; for Python, `vulture` does. For other languages, and when an analyser cannot run, an orphan is a definition that only its own line names; a decorated definition counts as called, and so do the names that a runtime calls (`main`, `String`, `ServeHTTP`, `fmt`, ...). |
+| `unmeasured_files` | A file that slopgate should read and cannot: it is larger than 1 MiB or has a control character in its name. Such a file could hide anything. |
 | `gate_workflow` | A workflow that names slopgate. This metric is frozen: the pull request fails when the workflow changes at all, apart from the version of an action and the runner. |
 
 `logic_lines`, the lines of logic outside the tests, is in the report and is never gated.
 
 Test paths are `tests/`, `testdata/`, `testutil/`, `fixtures/`, `mocks/`, `__tests__/`, `test_*`, `*_test.*`, `*.spec.*`, `conftest.py` and `noxfile.py`.
-A file with a control character in its name is not read.
+The patterns for suppressions ignore case, so `# NOQA` counts.
+Text that is not UTF-8 is still read.
 
 ## How the gate works
 
@@ -36,7 +38,7 @@ To accept one, add a trailer with the metric and the reason to a commit of the p
 Slopgate-Allow: dependencies cosign is needed to sign the release
 ```
 
-The trailer names one or more metrics, separated by spaces or commas, in any case. The reason follows them.
+The trailer names one metric, or more with a comma after each but the last, in any case. The reason follows them.
 A trailer without a reason is ignored.
 Only commits of the pull request count, not the commits that the base branch gained meanwhile.
 `git log --grep=Slopgate-Allow` lists every exception that a repository made.
@@ -102,7 +104,8 @@ Of the 9 merges that only the copies with other names caught, most were twin fun
 - The gate compares counts. A swap that keeps the count passes: one new `TODO` for one removed `TODO`, or one new dependency for one removed. The trailer is written by the author of the pull request, so a reviewer must read the trailers.
 - A stricter linter configuration also adds lines to `lint_config`, and needs a trailer.
 - `gate_workflow` cannot see a pull request that stops the gate from running. Only the audit sees that, up to a day later.
-- An analyser loads the code of the pull request. `deadcode` runs with cgo off and `vulture` only parses, so neither runs that code; the job still needs no secret and a read-only token.
+- An analyser that ran on the base and fails on the pull request fails the gate, so a file that it cannot read does not bring back the matching by name.
+- An analyser loads the code of the pull request. `deadcode` runs with cgo off and `vulture` only parses, so neither runs that code, and the build keeps the checkout off Python's module path. Give the job no secret and a read-only token all the same.
 - Code in `vendor/`, `dist/`, `node_modules/`, `third_party/`, `target/`, a test path or a file type that slopgate does not read is not measured.
 - A manifest key that is not listed above (for example Poetry's `[tool.poetry.dependencies]`) is not read.
 - The base is the first parent of the merge commit that `actions/checkout` makes for a pull request. A checkout of the head commit with a merge of the base branch in it compares with the wrong parent. Keep the default merge ref.

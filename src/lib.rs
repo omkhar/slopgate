@@ -26,7 +26,7 @@ pub use analysers::Tools;
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 /// The metrics that may not grow, in the order of the report.
-pub const GATED: [&str; 8] = [
+pub const GATED: [&str; 9] = [
     "security_suppressions",
     "suppressions",
     "lint_config",
@@ -34,6 +34,7 @@ pub const GATED: [&str; 8] = [
     "dependencies",
     "duplicate_lines",
     "orphan_definitions",
+    "unmeasured_files",
     "gate_workflow",
 ];
 /// A block of this many identical lines in two places is a duplicate.
@@ -69,11 +70,11 @@ re!(
 );
 re!(
     SECURITY_SUPPRESSION,
-    r"#\s*nosec|nosemgrep|zizmor:\s*ignore|NOSONAR|nolint:[\w,]*gosec|gitleaks:allow|trivy:ignore|checkov:skip|tfsec:ignore|noqa:[\w, ]*\bS\d{3}"
+    r"(?i)#\s*nosec|nosemgrep|zizmor:\s*ignore|NOSONAR|nolint:[\w,]*gosec|gitleaks:allow|trivy:ignore|checkov:skip|tfsec:ignore|noqa:[\w, ]*\bS\d{3}"
 );
 re!(
     SUPPRESSION,
-    r"shellcheck\s+disable=|//\s*nolint|#\s*(\w+:\s*)?noqa|type:\s*ignore|pylint:\s*disable|eslint-disable|@ts-(ignore|expect-error|nocheck)|pragma:\s*no cover|//\s*lint:(file-)?ignore|pyright:\s*ignore|pyre-ignore|biome-ignore|istanbul\s+ignore|#\s*fmt:\s*off|#!?\[(allow|expect)\("
+    r"(?i)shellcheck\s+disable=|//\s*nolint|#\s*(\w+:\s*)?noqa|type:\s*ignore|pylint:\s*disable|eslint-disable|@ts-(ignore|expect-error|nocheck)|pragma:\s*no cover|//\s*lint:(file-)?ignore|pyright:\s*ignore|pyre-ignore|biome-ignore|istanbul\s+ignore|#\s*fmt:\s*off|#!?\[(allow|expect)\("
 );
 re!(TODO, r"\b(TODO|FIXME|XXX|HACK)\b");
 re!(
@@ -110,8 +111,10 @@ pub struct Item {
 }
 
 impl Item {
+    /// A control character in the text could forge a workflow command in the log, so each one becomes a space.
     fn at(file: &str, line: usize, text: &str) -> Self {
-        Self { key: format!("{file}: {text}"), file: file.to_owned(), line }
+        let printable = |text: &str| text.replace(char::is_control, " ");
+        Self { key: format!("{}: {}", printable(file), printable(text)), file: file.to_owned(), line }
     }
 }
 
@@ -169,37 +172,42 @@ pub(crate) fn git(dir: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// Each tracked text file worth reading.
-fn tracked(root: &Path) -> Result<Vec<Tracked>> {
-    let mut files = Vec::new();
+/// Each tracked text file worth reading, and the names of the files that should be read and cannot be.
+fn tracked(root: &Path) -> Result<(Vec<Tracked>, Vec<String>)> {
+    let (mut files, mut unmeasured) = (Vec::new(), Vec::new());
     for name in git(root, &["ls-files", "-z"])?.split('\0').filter(|name| !name.is_empty()) {
-        if CONTROL.is_match(name) || SKIP.is_match(name) {
-            continue;
-        }
         let path = root.join(name);
         let Ok(meta) = path.symlink_metadata() else { continue };
-        if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
+        if SKIP.is_match(name) || !meta.is_file() {
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(&path) else { continue };
-        let lines: Vec<String> = text.trim_start_matches('\u{feff}').lines().map(str::to_owned).collect();
         let mut suffix =
             path.extension().map_or_else(String::new, |ext| format!(".{}", ext.to_string_lossy().to_lowercase()));
+        let test = TEST.is_match(name);
+        if !test && !SOURCE.contains(&suffix.as_str()) && !CONFIG.contains(&suffix.as_str()) {
+            continue;
+        }
+        // A file that is not read could hide anything, so it is counted and never skipped in silence.
+        if CONTROL.is_match(name) || meta.len() > MAX_FILE_BYTES {
+            unmeasured.push(name.to_owned());
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&path) else { continue };
+        let text = String::from_utf8_lossy(&bytes);
+        let lines: Vec<String> = text.trim_start_matches('\u{feff}').lines().map(str::to_owned).collect();
         if suffix.is_empty() && lines.first().is_some_and(|line| line.starts_with("#!")) {
             ".sh".clone_into(&mut suffix);
         }
-        let kind = if TEST.is_match(name) {
+        let kind = if test {
             Kind::Test
         } else if SOURCE.contains(&suffix.as_str()) {
             Kind::Code
-        } else if CONFIG.contains(&suffix.as_str()) {
-            Kind::Config
         } else {
-            continue;
+            Kind::Config
         };
         files.push(Tracked { name: name.to_owned(), suffix, kind, lines });
     }
-    Ok(files)
+    Ok((files, unmeasured))
 }
 
 fn is_comment(text: &str) -> bool {
@@ -287,9 +295,12 @@ fn has_structure(block: &[Logic]) -> bool {
 /// # Errors
 /// When git cannot list the files of `root`.
 pub fn measure(root: &Path, tools: &Tools) -> Result<Measured> {
-    let files = tracked(root)?;
+    let (files, unmeasured) = tracked(root)?;
     let mut measured = Measured::default();
     let mut add = |metric: &'static str, item: Item| measured.items.entry(metric).or_default().push(item);
+    for name in &unmeasured {
+        add("unmeasured_files", Item::at(name, 0, "too large or oddly named to read"));
+    }
     let mut deps: BTreeMap<String, &str> = BTreeMap::new();
     let mut uses: HashMap<&str, usize> = HashMap::new();
     let mut logic: Vec<(&str, Vec<Logic>)> = Vec::new();

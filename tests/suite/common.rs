@@ -60,9 +60,13 @@ impl Repo {
 
     /// An untracked program that prints `output` and exits with `code`, to stand in for an analyser.
     pub fn fake_tool(&self, name: &str, output: &str, code: i32) -> PathBuf {
+        self.script(name, &format!("cat <<'END'\n{output}\nEND\nexit {code}"))
+    }
+
+    /// An untracked shell script, to stand in for an analyser.
+    pub fn script(&self, name: &str, body: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
-        let path =
-            self.write(&format!(".git/{name}"), &format!("#!/bin/sh\ncat <<'END'\n{output}\nEND\nexit {code}\n"));
+        let path = self.write(&format!(".git/{name}"), &format!("#!/bin/sh\n{body}\n"));
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("the tool is executable");
         path
     }

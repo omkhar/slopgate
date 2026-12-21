@@ -53,6 +53,7 @@ fn slop() -> Vec<(&'static str, Change, &'static str)> {
             "gate_workflow",
         ),
         ("gate removed", vec![(GATE_WORKFLOW, "jobs: {}\n".to_owned())], "gate_workflow"),
+        ("file too large to read", vec![("data.json", "[1, 2, 3]\n".repeat(110_000))], "unmeasured_files"),
     ]
 }
 

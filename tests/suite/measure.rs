@@ -30,6 +30,8 @@ fn suppression_forms() {
         "// biome-ignore lint: x",
         "/* istanbul ignore next */",
         "# fmt: off",
+        "# NOQA",
+        "# Type: Ignore",
         "#[allow(dead_code)]",
         "#![expect(unused)]",
     ];
@@ -44,6 +46,8 @@ fn suppression_forms() {
         "# checkov:skip=CKV_1",
         "# tfsec:ignore:x",
         "run(x)  # noqa: E501, S603",
+        "run(x)  # NOQA: S603",
+        "x = 1  # NOSEC",
     ];
     let neither = ["# shellcheck source=x.sh", "x = no_cover", "# nothing to see", "#[derive(Debug)]"];
     let found = measured(&[("a.py", &style.join("\n")), ("b.py", &security.join("\n")), ("c.py", &neither.join("\n"))]);
@@ -86,6 +90,8 @@ fn what_is_skipped() {
         ("go.sum", todo),
         ("a.lock", todo),
         ("notes.rb", todo),
+        ("huge.rb", &big),
+        ("vendor/huge.py", &big),
         ("README.md", todo),
         ("gone.py", todo),
         ("q\n::error::x.py", todo),
@@ -98,7 +104,12 @@ fn what_is_skipped() {
     std::fs::write(repo.root.join("bin.py"), b"\xff\xfe# TODO\n").expect("the file is written");
     repo.git(&["add", "link.py", "bin.py"]); // gone.py stays in the index but not on disk
     assert_eq!(edge.len(), 1 << 20, "a file of exactly 1 MiB is still read");
-    assert_eq!(keys(&repo.measure(), "todo_markers"), ["edge.py: # TODO!", "real.py: # TODO"]);
+    let head = repo.measure();
+    // Text that is not UTF-8 is still read, and a file that cannot be read is counted.
+    assert_eq!(keys(&head, "todo_markers"), ["bin.py: \u{fffd}\u{fffd}# TODO", "edge.py: # TODO!", "real.py: # TODO"]);
+    let unread = "too large or oddly named to read";
+    let expected = [format!("big.py: {unread}"), format!("over.py: {unread}"), format!("q ::error::x.py: {unread}")];
+    assert_eq!(keys(&head, "unmeasured_files"), expected);
 }
 
 #[test]

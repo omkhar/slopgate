@@ -29,7 +29,8 @@ if needs '*.go'; then
 fi
 
 if needs '*.py'; then
-  if python3 -m venv "${out}/venv" &&
+  # -I keeps the checkout off the module path: a venv.py in a pull request must not run here.
+  if python3 -I -m venv "${out}/venv" &&
     "${out}/venv/bin/pip" install --quiet --require-hashes --requirement "${here}/tools/requirements.txt"; then
     echo "vulture=${out}/venv/bin/vulture" >>"${GITHUB_OUTPUT}"
   else
