@@ -22,4 +22,4 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: omkhar/slopgate@23c941547b3b4e520447cf95a95d30fd697a6250 # v1.0.0
+      - uses: omkhar/slopgate@21dc7da1c57fd2922facfeaee9fcd43b283985e3 # v2.0.0
