@@ -80,7 +80,7 @@ Replay of the last 40 merges of 11 repositories on 2026-12-20, 379 merges:
 
 The failures of a person: 32 for a new dependency (mostly a new action in a workflow), 19 for a suppression, 18 for a copied block and 2 for an orphan; some merges fail on more than one metric. An action counts one time for the repository, not one time for each workflow that uses it.
 The replay does not read trailers, so it counts a merge that carried one as a failure.
-The copied blocks in `fan-analysis` were real copies of regular expressions between two programs.
+The copied blocks in one repository were real copies of regular expressions between two programs.
 Tables of data with lone brackets were false alarms, and lone brackets no longer count.
 
 ## Known limitations
