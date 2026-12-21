@@ -1,0 +1,12 @@
+[package]
+name = "slopgate"
+version = "2.0.0"
+edition = "2024"
+rust-version = "1.100"
+description = "Refuses a pull request that adds slop."
+publish = false
+
+[dependencies]
+regex = "1"
+serde_json = "1"
+toml = "1"

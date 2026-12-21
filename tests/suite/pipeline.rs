@@ -1,0 +1,308 @@
+use slopgate::{Tools, measure};
+
+use crate::common::{Files, NO_BASE, Repo, code, keys, path_text, stderr, stdout};
+use crate::gate::APP;
+
+const TODO: &str = "# TODO: handle errors\n";
+
+fn base() -> Repo {
+    Repo::new(&[("app.py", APP), ("requirements.txt", "requests==2.0\n")])
+}
+
+fn with_todo(repo: &Repo, message: &str) {
+    repo.commit(&[("app.py", &format!("{APP}{TODO}"))], message);
+}
+
+#[test]
+fn ci_fails_a_pull_request_that_adds_slop() {
+    let repo = base();
+    with_todo(&repo, "change");
+    let out = repo.ci(&repo.base_sha, "pull_request");
+    assert_eq!(code(&out), 1, "{}", stderr(&out));
+    assert!(stdout(&out).contains("`todo_markers` app.py: # TODO: handle errors"));
+    assert!(!stdout(&out).contains("::warning"), "annotations are for GitHub Actions only");
+    assert!(!stdout(&out).contains("Note:"), "no analyser was asked for, so none failed");
+    assert!(stdout(&out).contains("Remove the new items, or add a `Slopgate-Allow: <metric> <reason>` trailer"));
+    repo.commit(&[("app.py", APP)], "undo");
+    let out = repo.ci(&repo.base_sha, "pull_request");
+    assert_eq!(code(&out), 0);
+    assert!(!stdout(&out).contains("Remove the new items"), "a change that passes needs no advice");
+    assert!(std::fs::read_to_string(repo.summary()).expect("the summary is written").contains("## slopgate"));
+}
+
+#[test]
+fn ci_marks_each_new_item_on_its_line_in_github_actions() {
+    let repo = base();
+    let files: Files = &[
+        ("app.py", &format!("{APP}{TODO}")),
+        ("a,b:c.py", "# TODO 100% \n"),
+        ("requirements.txt", "requests==2.0\nleft-pad\n"),
+    ];
+    repo.commit(files, "change");
+    let env =
+        [("SLOPGATE_BASE", repo.base_sha.as_str()), ("GITHUB_EVENT_NAME", "pull_request"), ("GITHUB_ACTIONS", "true")];
+    let out = stdout(&repo.run(&["ci"], &env));
+    assert!(
+        out.contains("::warning file=app.py,line=13,title=slopgate::new todo_markers: app.py: # TODO: handle errors"),
+        "{out}"
+    );
+    assert!(
+        out.contains("::warning file=a%2Cb%3Ac.py,line=1,title=slopgate::new todo_markers: a,b:c.py: # TODO 100%25"),
+        "{out}"
+    );
+    assert!(out.contains("`dependencies` requirements.txt: pip:left-pad"));
+    assert_eq!(out.matches("::warning").count(), 2, "an item without a line is not marked");
+}
+
+#[test]
+fn trailers() {
+    let cases = [
+        ("Slopgate-Allow: todo_markers tracked in the issue list", 0, false),
+        ("Slopgate-Allow: dependencies wrong metric", 1, false),
+        ("Slopgate-Allow: duplicate_lines, todo_markers both of them", 0, false),
+        ("Slopgate-Allow: duplicate_lines,todo_markers", 1, true),
+        ("Slopgate-Allow: todo_markers", 1, true),
+        ("Slopgate-Allow: TODO_Markers shouting", 0, false),
+        ("slopgate-allow: todo_markers lower case key", 0, false),
+        ("Slopgate-Allow: dependencies the todo_markers reason is not a metric list", 1, false),
+        ("Slopgate-Allow: because todo_markers", 1, false),
+        ("Slopgate-Allow:", 1, false),
+        ("Fixes: todo_markers", 1, false),
+    ];
+    for (trailer, expected, without_reason) in cases {
+        let repo = base();
+        with_todo(&repo, &format!("change\n\n{trailer}"));
+        repo.commit(&[("note.py", "pass\n")], "more");
+        let out = repo.ci(&repo.base_sha, "pull_request");
+        assert_eq!(code(&out), expected, "{trailer}");
+        assert_eq!(stdout(&out).contains("trailer without a reason was ignored"), without_reason, "{trailer}");
+    }
+}
+
+#[test]
+fn a_pull_request_without_a_base_fails_and_a_push_reports() {
+    let repo = base();
+    with_todo(&repo, "change");
+    for event in ["pull_request", "merge_group"] {
+        let out = repo.ci("", event);
+        assert_eq!(code(&out), 2);
+        assert!(stderr(&out).contains("no base commit"));
+    }
+    let out = repo.ci("", "push");
+    assert_eq!(code(&out), 0);
+    assert!(stdout(&out).contains("| todo_markers | 1 | 1 | +0 | ok |"));
+}
+
+#[test]
+fn a_missing_base_commit_says_what_to_do() {
+    let repo = base();
+    repo.commit(&[("note.py", "pass\n")], "change");
+    let out = repo.ci(NO_BASE, "pull_request");
+    assert_eq!(code(&out), 2);
+    assert_eq!(stderr(&out).trim(), format!("slopgate: base commit {NO_BASE} is missing; fetch-depth: 0 is needed"));
+}
+
+#[test]
+fn a_broken_base_manifest_does_not_block_the_fix() {
+    let repo = Repo::new(&[("package.json", "{bad"), ("a.py", "x = 1\n")]);
+    repo.commit(&[("package.json", "{}")], "fix");
+    assert_eq!(code(&repo.ci(&repo.base_sha, "pull_request")), 0);
+}
+
+/// Check out the merge commit of a pull request after the base branch moved on.
+fn merge(pull_request: (Files, &str), main_commits: &[(Files, &str)]) -> Repo {
+    let repo = base();
+    repo.git(&["checkout", "-q", "-b", "pr"]);
+    repo.commit(pull_request.0, pull_request.1);
+    repo.git(&["checkout", "-q", "main"]);
+    for (files, message) in main_commits {
+        repo.commit(files, message);
+    }
+    repo.git(&["checkout", "-q", "-b", "merge"]);
+    repo.git(&["merge", "-q", "--no-ff", "pr", "-m", "Merge pr"]);
+    repo
+}
+
+#[test]
+fn the_first_parent_of_a_merge_commit_is_the_base() {
+    let moved = format!("{APP}# TODO from main\n");
+    let repo = merge((&[("w.py", "w = 1\n")], "clean"), &[(&[("app.py", &moved)], "main moved")]);
+    assert_eq!(code(&repo.ci(&repo.base_sha, "pull_request")), 0); // the payload base is stale
+    assert_eq!(code(&repo.ci(&repo.git(&["rev-parse", "HEAD^1"]), "pull_request")), 0);
+    assert!(repo.git(&["worktree", "list"]).lines().count() == 1, "the checkout of the base is removed");
+}
+
+#[test]
+fn trailers_come_from_the_pull_request_and_not_from_the_base_branch() {
+    let requirements: Files = &[("requirements.txt", "requests==2.0\nleft-pad==1.0\n")];
+    let on_main: Files = &[("note.py", "pass\n")];
+    let repo = merge((requirements, "adds a dependency"), &[(on_main, "main\n\nSlopgate-Allow: dependencies on main")]);
+    assert_eq!(code(&repo.ci(&repo.base_sha, "pull_request")), 1);
+    let repo = merge((requirements, "adds one\n\nSlopgate-Allow: dependencies needed"), &[]);
+    assert_eq!(code(&repo.ci(&repo.base_sha, "pull_request")), 0);
+}
+
+const GO: Files = &[
+    ("go.mod", "module example.invalid/x\n"),
+    ("cmd/main.go", "package main\n\nfunc main() {}\n\nfunc dead() {}\n\nfunc alsoDead() {}\n"),
+    ("cmd/main_test.go", "package main\n\nfunc helper() {}\n"),
+    ("tool.py", "def unused():\n    pass\n"),
+];
+
+#[test]
+fn an_analyser_replaces_the_name_matching_for_its_language() {
+    let repo = Repo::new(GO);
+    let by_name = ["cmd/main.go: alsoDead", "cmd/main.go: dead", "tool.py: unused"];
+    assert_eq!(keys(&repo.measure(), "orphan_definitions"), by_name);
+    assert!(repo.measure().failed_tools.is_empty(), "no analyser was asked for, so none failed");
+
+    let found = "cmd/main.go:5:6: unreachable func: dead\ncmd/main_test.go:3:6: unreachable func: helper\nnoise";
+    let tools = Tools { deadcode: Some(repo.fake_tool("deadcode", found, 0)), vulture: None };
+    let head = measure(&repo.root, &tools).expect("the checkout is measured");
+    assert_eq!(keys(&head, "orphan_definitions"), ["cmd/main.go: dead", "tool.py: unused"]);
+    assert_eq!(head.of("orphan_definitions")[0].line, 5);
+
+    let found = "tool.py:1: unused function 'unused' (60% confidence)\ntool.py:3: unused variable 'x' (60% confidence)";
+    let tools = Tools { deadcode: None, vulture: Some(repo.fake_tool("vulture", found, 3)) };
+    let head = measure(&repo.root, &tools).expect("the checkout is measured");
+    assert_eq!(keys(&head, "orphan_definitions"), by_name);
+    assert!(head.failed_tools.is_empty());
+}
+
+#[test]
+fn an_analyser_runs_in_each_module_that_has_code() {
+    let repo =
+        Repo::new(&[("engine/go.mod", "module x\n"), ("engine/a.go", "package a\n"), ("tools/go.mod", "module t\n")]);
+    let tool = repo
+        .write(".git/deadcode", "#!/bin/sh\necho \"$(basename \"$PWD\").go:1:1: unreachable func: $CGO_ENABLED\"\n");
+    repo.git(&["update-index", "--refresh"]);
+    std::fs::set_permissions(&tool, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        .expect("the tool is executable");
+    let head = measure(&repo.root, &Tools { deadcode: Some(tool), vulture: None }).expect("the checkout is measured");
+    assert_eq!(keys(&head, "orphan_definitions"), [] as [&str; 0], "engine.go is not a tracked file");
+    assert!(head.failed_tools.is_empty());
+}
+
+#[test]
+fn an_analyser_that_fails_is_left_out_of_both_sides() {
+    let repo = Repo::new(GO);
+    let broken = Tools {
+        deadcode: Some(repo.fake_tool("deadcode", "cmd/main.go:5:6: unreachable func: dead", 1)),
+        vulture: None,
+    };
+    let head = measure(&repo.root, &broken).expect("the checkout is measured");
+    assert_eq!(head.failed_tools, ["deadcode"]);
+    assert_eq!(head.of("orphan_definitions").len(), 3, "the names are matched as if there were no analyser");
+    let missing = Tools { deadcode: None, vulture: Some(repo.root.join("no-such-tool")) };
+    assert_eq!(measure(&repo.root, &missing).expect("the checkout is measured").failed_tools, ["vulture"]);
+
+    // The analyser that works stays: it finds nothing, so only the names of the other language are left.
+    repo.commit(&[("note.py", "pass\n")], "change");
+    let (bad, good) = (path_text(&repo.fake_tool("bad", "", 1)), path_text(&repo.fake_tool("good", "", 0)));
+    for (failing, working, orphans) in
+        [("SLOPGATE_DEADCODE", "SLOPGATE_VULTURE", 2), ("SLOPGATE_VULTURE", "SLOPGATE_DEADCODE", 1)]
+    {
+        let env = [
+            ("SLOPGATE_BASE", repo.base_sha.as_str()),
+            ("GITHUB_EVENT_NAME", "pull_request"),
+            (failing, bad.as_str()),
+            (working, good.as_str()),
+        ];
+        let out = repo.run(&["ci"], &env);
+        assert_eq!(code(&out), 0, "{}", stderr(&out));
+        let tool = failing.trim_start_matches("SLOPGATE_").to_lowercase();
+        assert!(stdout(&out).contains(&format!("Note: `{tool}` could not run, so its language was matched by name.")));
+        let row = format!("| orphan_definitions | {orphans} | {orphans} | +0 | ok |");
+        assert!(stdout(&out).contains(&row), "{}", stdout(&out));
+        assert_eq!(stdout(&out).matches("Note:").count(), 1);
+    }
+}
+
+#[test]
+fn replay_lists_what_each_commit_made_worse() {
+    let repo = base();
+    with_todo(&repo, "add a todo");
+    repo.commit(&[("app.py", "run(1)\n")], "shrink");
+    let out = stdout(&repo.run(&["replay", "."], &[]));
+    let rows: Vec<&str> = out.lines().collect();
+    assert_eq!(rows.len(), 2, "{out}");
+    assert!(
+        rows[0].contains(r#""subject":"add a todo""#) && rows[0].contains(r#""worse":{"todo_markers":1}"#),
+        "{out}"
+    );
+    assert!(rows[0].contains(r#""better":{}"#) && rows[0].contains(r#""logic_lines":0"#), "{out}");
+    assert!(rows[1].contains(r#""better":{"todo_markers":-1}"#) && rows[1].contains(r#""logic_lines":-10"#), "{out}");
+    assert_eq!(stdout(&repo.run(&["replay", ".", "1"], &[])).lines().count(), 1);
+    assert!(repo.git(&["worktree", "list"]).lines().count() == 1);
+}
+
+#[test]
+fn command_line() {
+    let repo = base();
+    let out = stdout(&repo.run(&["measure"], &[]));
+    for metric in slopgate::GATED {
+        assert!(out.contains(&format!("\"{metric}\": ")), "{metric}");
+    }
+    assert!(out.contains("\"logic_lines\": 11") && out.contains("\"requirements.txt: pip:requests\""), "{out}");
+    assert_eq!(stdout(&repo.run(&["measure", "."], &[])), out);
+    for args in
+        [&[][..], &["measure", "a", "b"], &["ci", "x"], &["replay"], &["replay", ".", "many"], &["same-workflow", "a"]]
+    {
+        let out = repo.run(args, &[]);
+        assert_eq!(code(&out), 64, "{args:?}");
+        assert!(stderr(&out).contains("slopgate measure [DIR]"));
+    }
+    let out = repo.run(&["measure", "/no/such/folder"], &[]);
+    assert_eq!(code(&out), 70);
+    assert!(stderr(&out).starts_with("slopgate: git ls-files -z failed"), "{}", stderr(&out));
+}
+
+#[test]
+fn same_workflow() {
+    let repo = base();
+    let workflow = "jobs:\n  a:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: omkhar/slopgate@abc # v1\n";
+    repo.write("a.yml", workflow);
+    repo.write("b.yml", &workflow.replace("@abc # v1", "@def # v2").replace("ubuntu-24.04", "ubuntu-26.04-arm"));
+    repo.write("c.yml", &format!("{workflow}        continue-on-error: true\n"));
+    assert_eq!(code(&repo.run(&["same-workflow", "a.yml", "b.yml"], &[])), 0);
+    assert_eq!(code(&repo.run(&["same-workflow", "a.yml", "c.yml"], &[])), 1);
+    let out = repo.run(&["same-workflow", "a.yml", "gone.yml"], &[]);
+    assert_eq!(code(&out), 70);
+    assert!(stderr(&out).starts_with("slopgate: gone.yml: "));
+}
+
+/// Runs when the analysers are installed; `SLOPGATE_REQUIRE_ANALYSERS` makes their absence a failure.
+#[test]
+fn the_real_analysers_find_dead_code() {
+    let tools = Tools::from_env();
+    if tools.deadcode.is_none() || tools.vulture.is_none() {
+        assert!(std::env::var_os("SLOPGATE_REQUIRE_ANALYSERS").is_none(), "the analysers are not installed");
+        return;
+    }
+    let repo = Repo::new(&[
+        ("go.mod", "module example.invalid/fix\n\ngo 1.24\n"),
+        (
+            "cmd/app/main.go",
+            "package main\n\nimport \"example.invalid/fix/lib\"\n\nfunc main() { lib.Used() }\n\nfunc deadMain() {}\n",
+        ),
+        (
+            "lib/lib.go",
+            "package lib\n\ntype T struct{}\n\nfunc Used() {}\n\nfunc Dead() {}\n\nfunc (T) DeadMethod() {}\n\nfunc OnlyTested() {}\n",
+        ),
+        ("lib/lib_test.go", "package lib\n\nimport \"testing\"\n\nfunc TestX(t *testing.T) { OnlyTested() }\n"),
+        ("tool.py", "def unused():\n    pass\n\n\ndef used():\n    pass\n\n\nused()\n"),
+        ("tests/test_tool.py", "import tool\n\n\ndef test_it():\n    tool.unused()\n"),
+    ]);
+    let head = measure(&repo.root, &tools).expect("the checkout is measured");
+    assert!(head.failed_tools.is_empty(), "{:?}", head.failed_tools);
+    assert_eq!(
+        keys(&head, "orphan_definitions"),
+        [
+            "cmd/app/main.go: deadMain",
+            "lib/lib.go: Dead",
+            "lib/lib.go: OnlyTested",
+            "lib/lib.go: T.DeadMethod",
+            "tool.py: unused",
+        ]
+    );
+}
