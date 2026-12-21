@@ -3,8 +3,15 @@ description: Refuses a pull request that adds slop. Check out the repository wit
 runs:
   using: composite
   steps:
+    - name: Build slopgate and the analysers that the repository needs
+      id: build
+      shell: bash
+      run: '"${GITHUB_ACTION_PATH}/tools/build.sh" "${RUNNER_TEMP}/slopgate"'
     - name: Compare the pull request with its base
       shell: bash
       env:
+        SLOPGATE: ${{ steps.build.outputs.bin }}
         SLOPGATE_BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
-      run: python3 "${GITHUB_ACTION_PATH}/slopgate.py" ci
+        SLOPGATE_DEADCODE: ${{ steps.build.outputs.deadcode }}
+        SLOPGATE_VULTURE: ${{ steps.build.outputs.vulture }}
+      run: '"${SLOPGATE}" ci'

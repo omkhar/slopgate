@@ -1,0 +1,76 @@
+name: Audit
+
+# A pull request can edit the workflow that gates it, and then no gate runs to object.
+# This job is outside every gated repository, so no pull request there can switch it off.
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  audit:
+    name: Gate workflows are intact
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: audit
+    permissions:
+      contents: read
+    steps:
+      - id: secrets
+        name: Check the App secrets
+        env:
+          APP_CLIENT_ID: ${{ secrets.AUDIT_APP_CLIENT_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.AUDIT_APP_PRIVATE_KEY }}
+        run: |
+          if [[ -z "${APP_CLIENT_ID}" || -z "${APP_PRIVATE_KEY}" ]]; then
+            echo "::notice::The audit is inactive until AUDIT_APP_CLIENT_ID and AUDIT_APP_PRIVATE_KEY exist as secrets of the audit environment."
+            exit 0
+          fi
+          echo "present=true" >> "${GITHUB_OUTPUT}"
+
+      - name: Checkout
+        if: steps.secrets.outputs.present == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - id: app-token
+        if: steps.secrets.outputs.present == 'true'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.AUDIT_APP_CLIENT_ID }}
+          private-key: ${{ secrets.AUDIT_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          permission-contents: read
+
+      - name: Compare the gate workflow of each repository with the template
+        if: steps.secrets.outputs.present == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          # The names of the gated repositories, separated by spaces. Some are private, so the list is not in this file.
+          REPOSITORIES: ${{ vars.AUDIT_REPOSITORIES }}
+        run: |
+          cargo build --release --locked --quiet
+          failed=0
+          number=0
+          for repository in ${REPOSITORIES}; do
+            # This log is public and some of the names are not, so a repository is named by its place in the list.
+            echo "::add-mask::${repository}"
+            number=$((number + 1))
+            found="${RUNNER_TEMP}/found.yml"
+            path="repos/${GITHUB_REPOSITORY_OWNER}/${repository}/contents/.github/workflows/slopgate.yml"
+            if gh api "${path}" --header "Accept: application/vnd.github.raw" >"${found}" 2>/dev/null &&
+              target/release/slopgate same-workflow consumer/slopgate.yml "${found}"; then
+              echo "repository ${number}: intact"
+            else
+              echo "::error::repository ${number} of AUDIT_REPOSITORIES: the gate workflow is missing or differs from consumer/slopgate.yml"
+              failed=1
+            fi
+          done
+          exit "${failed}"

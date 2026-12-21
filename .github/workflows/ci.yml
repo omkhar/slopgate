@@ -17,7 +17,7 @@ jobs:
   test:
     name: Test
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -25,8 +25,51 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Run the evals
-        run: python3 -W error -m unittest -v
+      - name: Format and lint
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
 
-      - name: Gate this repository with itself
+      - name: Build the analysers
+        id: build
+        # A pull request must not run its own code in this step, so a module that fails when it is imported is planted.
+        run: |
+          echo 'raise SystemExit("the build ran code from the checkout")' >venv.py
+          tools/build.sh "${RUNNER_TEMP}/slopgate" all
+          rm venv.py
+          test -x "${RUNNER_TEMP}/slopgate/venv/bin/vulture"
+
+      - name: Run the evals, with the real analysers
+        env:
+          SLOPGATE_DEADCODE: ${{ steps.build.outputs.deadcode }}
+          SLOPGATE_VULTURE: ${{ steps.build.outputs.vulture }}
+          SLOPGATE_REQUIRE_ANALYSERS: "1"
+        run: cargo test --locked
+
+      - name: Gate this repository with slopgate itself
         uses: ./
+
+  mutants:
+    name: Mutants in the changed lines
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install cargo-mutants
+        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: cargo-mutants
+
+      # A change to the gate must come with a test that fails when the change is broken.
+      - name: Break each changed line and expect a test to fail
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git diff "${BASE}...HEAD" >"${RUNNER_TEMP}/change.diff"
+          cargo mutants --no-shuffle --jobs 2 --timeout 300 --in-diff "${RUNNER_TEMP}/change.diff"

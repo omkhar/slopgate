@@ -10,3 +10,32 @@ updates:
       github-actions:
         patterns:
           - "*"
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: daily
+    cooldown:
+      default-days: 7
+    groups:
+      cargo:
+        patterns:
+          - "*"
+  - package-ecosystem: rust-toolchain
+    directory: /
+    schedule:
+      interval: daily
+    cooldown:
+      default-days: 7
+  # The analysers that the action builds: deadcode for Go and vulture for Python.
+  - package-ecosystem: gomod
+    directory: /tools
+    schedule:
+      interval: daily
+    cooldown:
+      default-days: 7
+  - package-ecosystem: pip
+    directory: /tools
+    schedule:
+      interval: daily
+    cooldown:
+      default-days: 7
