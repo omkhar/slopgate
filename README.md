@@ -62,7 +62,7 @@ python3 slopgate.py measure /path/to/checkout
 - Each class must be caught by exactly one metric. This is the ablation: without that metric the case passes. A metric that no case needs must be deleted.
 - Ordinary work (a used function, a version update, documentation, a repetitive test, a deletion) must pass.
 
-`evals/replay.py CLONE [COUNT]` replays the gate over the history of a real repository.
+`replay.py CLONE [COUNT]` replays the gate over the history of a real repository.
 Run it before you change a metric or a threshold, and compare the result with the table below.
 
 Replay of the last 40 merges of 11 repositories on 2026-12-20, 379 merges:

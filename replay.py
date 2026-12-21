@@ -10,13 +10,11 @@ real work before a threshold or a metric changes.
 """
 
 import json
-import pathlib
 import subprocess
 import sys
 import tempfile
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
-import slopgate  # noqa: E402  (the path above must come first)
+import slopgate
 
 
 def git(clone, *args):
