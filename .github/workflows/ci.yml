@@ -47,7 +47,7 @@ jobs:
         run: cargo test --locked
 
       - name: Gate this repository with slopgate itself
-        uses: ./
+        uses: $/
 
   mutants:
     name: Mutants in the changed lines
