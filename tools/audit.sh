@@ -5,6 +5,7 @@
 set -euo pipefail
 slopgate=$1
 oldest=21dc7da1c57fd2922facfeaee9fcd43b283985e3 # v2.0.0
+oldest_for_action=3b0ce5850a0d1a925780f784312ff0b10a225633 # v2.1.0, the first version that guards the action
 work="$(mktemp -d)"
 trap 'rm -rf "${work}"' EXIT
 
@@ -17,6 +18,23 @@ workflow() { # get the gate workflow, which must be a regular file
   mode="$(api "${api_path}/git/trees/${head}?recursive=1" --jq ".tree[] | select(.path == \"${path}\") | .mode")" &&
     [[ "${mode}" == 100644 ]] &&
     api "${api_path}/contents/${path}?ref=${head}" --header "Accept: application/vnd.github.raw" >"${work}/workflow.yml"
+}
+
+action() { # get the action from the archive that a runner downloads, where it must be one regular file
+  local folder='*/.github/actions/slopgate' path=.github/actions/slopgate/action.yml names types
+  # The folder holds this one file in git too, not only in the archive.
+  names="$(api "${api_path}/contents/${path%/*}?ref=${head}" --jq 'map("\(.type) \(.name)") | join(",")')" &&
+    [[ "${names}" == "file action.yml" ]] &&
+    api "${api_path}/tarball/${head}" >"${work}/archive" &&
+    types="$(archive --list --verbose "${folder}" | cut -c1)" && [[ "${types}" == $'d\n-' ]] &&
+    archive --extract --to-stdout "${folder}/action.yml" >"${work}/action.yml" &&
+    # The archive of another commit can differ, unless this one holds the bytes that git holds.
+    api "${api_path}/contents/${path}?ref=${head}" --header "Accept: application/vnd.github.raw" >"${work}/action.raw" &&
+    cmp --silent "${work}/action.raw" "${work}/action.yml"
+}
+
+archive() {
+  tar --gzip --file="${work}/archive" --wildcards --no-wildcards-match-slash "$@" 2>/dev/null
 }
 
 same() { # same TEMPLATE FILE: they differ only in versions and runners
@@ -36,8 +54,16 @@ supported() { # supported OLDEST FILE: its version of slopgate is supported, OLD
 }
 
 intact() {
-  local gate="${work}/workflow.yml"
-  workflow && same consumer/slopgate.yml "${gate}" && released "${gate}" && supported "${oldest}" "${gate}"
+  local gate="${work}/workflow.yml" oldest_here="${oldest}"
+  workflow || return 1
+  if same consumer/slopgate.yml "${gate}"; then
+    gate="${work}/action.yml" oldest_here="${oldest_for_action}"
+    action && same consumer/action.yml "${gate}" || return 1
+  else
+    # The form before v2.1.0. Remove it when each repository has the action.
+    same consumer/workflow-only.yml "${gate}" || return 1
+  fi
+  released "${gate}" && supported "${oldest_here}" "${gate}"
 }
 
 failed=0

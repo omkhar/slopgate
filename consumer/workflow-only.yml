@@ -1,0 +1,25 @@
+name: slopgate
+
+on:
+  pull_request:
+
+permissions: {}
+
+concurrency:
+  group: slopgate-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  slopgate:
+    name: slopgate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      # The gate compares the merge commit with its base, so it needs the history.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: omkhar/slopgate@21dc7da1c57fd2922facfeaee9fcd43b283985e3 # v2.0.0

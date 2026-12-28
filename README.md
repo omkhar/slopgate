@@ -56,8 +56,9 @@ It waits 20 minutes for the required check. If the check passes later, run the j
 
 ## Use it in a repository
 
-Copy [`consumer/slopgate.yml`](consumer/slopgate.yml) to `.github/workflows/slopgate.yml`.
-`fetch-depth: 0` is necessary. Keep the default merge ref.
+Copy [`consumer/slopgate.yml`](consumer/slopgate.yml) to `.github/workflows/slopgate.yml` and [`consumer/action.yml`](consumer/action.yml) to `.github/actions/slopgate/action.yml`.
+Keep no other file in that folder. Add `/.github/actions/*` to the `directories` of the `github-actions` entry in `dependabot.yml`.
+The `fetch-depth: 0` in the action is necessary. Keep the default merge ref.
 Then make `slopgate` a required status check.
 
 The action builds slopgate from source at the pinned commit with the toolchain in `rust-toolchain.toml`.
@@ -74,7 +75,7 @@ cargo run --release -- measure /path/to/checkout
 A pull request can edit the workflow that gates it. There are two defences:
 
 - `gate_workflow` fails a pull request that changes the workflow and still runs the gate. It also reads each action in `.github/actions/` that names slopgate, and each file in `.github/actions/slopgate/`. It ignores a new version only when it is a full commit with a plain version comment, and a new runner only when it is a known Ubuntu label.
-- The [audit workflow](.github/workflows/audit.yml) of this repository compares the gate workflow of each public gated repository with `consumer/slopgate.yml` every day. It expects a supported version of slopgate and a release of `actions/checkout`. No pull request in a gated repository can change this job. It fails when it cannot read a repository. It has no stored key, so it does not audit a private repository yet.
+- The [audit workflow](.github/workflows/audit.yml) of this repository compares the gate workflow and the action of each public gated repository with `consumer/` every day. It expects the same action in git and in the archive that GitHub serves to a runner. It expects a supported version of slopgate and a release of `actions/checkout`. No pull request in a gated repository can change this job. It fails when it cannot read a repository. It has no stored key, so it does not audit a private repository yet.
 
 ## Evals
 
