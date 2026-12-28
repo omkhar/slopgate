@@ -98,9 +98,9 @@ re!(
     LINT_SECTION,
     r"^\[+\s*((tool[.:])?(ruff|mypy|pylint|pyright|bandit|flake8|pycodestyle|pydocstyle|coverage|vulture)\b|(workspace\.)?lints\b)"
 );
-// Only a full commit with a plain version comment, and only a label of an Ubuntu runner. Anything else stays in the shape.
+// Only a full commit with a plain version comment, and only a known label of an Ubuntu runner. Anything else stays in the shape.
 re!(PIN, r"^(\s*-?\s*uses:\s*[^@\s]+)@[0-9a-f]{40}(?: +# *v?[0-9][0-9A-Za-z.+-]*)?$");
-re!(RUNNER, r"^(\s*runs-on:) +ubuntu-[0-9a-z.-]+$");
+re!(RUNNER, r"^(\s*runs-on:) +ubuntu-(?:latest|2[46]\.04(?:-arm)?)$");
 /// The gate can hold its pins in this composite action, so each file in it belongs to the gate.
 const GATE_ACTION: &str = ".github/actions/slopgate/";
 
@@ -240,9 +240,13 @@ fn lint_config(name: &str, lines: &[String]) -> Vec<usize> {
 }
 
 /// A workflow without what a version bump or a move to another runner changes.
+/// The first character of each line tells a line that lost its version from a line that never had one.
 #[must_use]
 pub fn workflow_shape(lines: &[String]) -> String {
-    let shaped = lines.iter().map(|line| RUNNER.replace(&PIN.replace(line, "$1"), "$1").into_owned());
+    let shaped = lines.iter().map(|line| {
+        let kept = PIN.captures(line).or_else(|| RUNNER.captures(line));
+        kept.map_or_else(|| format!("={line}"), |kept| format!("~{}", &kept[1]))
+    });
     shaped.collect::<Vec<_>>().join("\n")
 }
 

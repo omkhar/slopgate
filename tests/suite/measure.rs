@@ -389,6 +389,10 @@ fn a_workflow_keeps_its_shape_over_a_version_bump_and_a_move_to_another_runner()
         workflow.replace("ubuntu-24.04", "ubuntu-24.04\r    if: false"),
         workflow.replace("ubuntu-24.04", "macos-15"),
         workflow.replace("ubuntu-24.04", "self-hosted"),
+        workflow.replace("ubuntu-24.04", "ubuntu-0"),
+        workflow.replace(" ubuntu-24.04", ""),
+        workflow.replace("@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # v1", ""),
+        workflow.replace("@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "@aaaaaaa"),
     ] {
         assert_ne!(workflow_shape(&lines(workflow)), workflow_shape(&lines(&other)), "{other}");
     }

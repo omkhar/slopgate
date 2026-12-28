@@ -46,6 +46,14 @@ jobs:
           SLOPGATE_REQUIRE_ANALYSERS: "1"
         run: cargo test --locked
 
+      # A version that is only on a branch is lost when the branch is squashed, and then no gate could use it.
+      - name: Expect each version of slopgate in the template and the audit to be on main
+        run: |
+          pins="$(grep -hoE '^oldest[a-z_]*=[0-9a-f]{40}|omkhar/slopgate@[0-9a-f]{40}' tools/audit.sh consumer/*.yml | grep -oE '[0-9a-f]{40}$')"
+          for pin in ${pins}; do
+            git merge-base --is-ancestor "${pin}" origin/main
+          done
+
       - name: Gate this repository with slopgate itself
         uses: $/
 
