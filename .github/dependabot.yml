@@ -3,6 +3,7 @@ updates:
   - package-ecosystem: github-actions
     directories:
       - /
+      - /.github/actions/*
       # The workflow that gated repositories copy.
       - /consumer
     schedule:
