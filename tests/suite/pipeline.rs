@@ -296,9 +296,14 @@ fn command_line() {
 #[test]
 fn same_workflow() {
     let repo = base();
-    let workflow = "jobs:\n  a:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: omkhar/slopgate@abc # v1\n";
+    let workflow = "jobs:\n  a:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: omkhar/slopgate@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # v1\n";
     repo.write("a.yml", workflow);
-    repo.write("b.yml", &workflow.replace("@abc # v1", "@def # v2").replace("ubuntu-24.04", "ubuntu-26.04-arm"));
+    repo.write(
+        "b.yml",
+        &workflow
+            .replace("@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # v1", "@dddddddddddddddddddddddddddddddddddddddd # v2")
+            .replace("ubuntu-24.04", "ubuntu-26.04-arm"),
+    );
     repo.write("c.yml", &format!("{workflow}        continue-on-error: true\n"));
     assert_eq!(code(&repo.run(&["same-workflow", "a.yml", "b.yml"], &[])), 0);
     assert_eq!(code(&repo.run(&["same-workflow", "a.yml", "c.yml"], &[])), 1);

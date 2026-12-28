@@ -11,6 +11,8 @@ pub const WINDOW: usize = 6; // the rules are pinned to the number in the README
 pub const NO_BASE: &str = "1111111111111111111111111111111111111111";
 pub const GATE_WORKFLOW: &str = ".github/workflows/slopgate.yml";
 
+pub const GATE_ACTION: &str = ".github/actions/slopgate/action.yml";
+
 pub type Files<'a> = &'a [(&'a str, &'a str)];
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);

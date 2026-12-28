@@ -374,13 +374,21 @@ fn lint_config_counts_the_lines_that_configure_a_linter() {
 #[test]
 fn a_workflow_keeps_its_shape_over_a_version_bump_and_a_move_to_another_runner() {
     let lines = |text: &str| text.lines().map(str::to_owned).collect::<Vec<_>>();
-    let workflow = "jobs:\n  a:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/checkout@abc # v1\n      - run: make\n";
-    let bumped = workflow.replace("@abc # v1", "@def # v2").replace("ubuntu-24.04", "ubuntu-26.04");
+    let workflow = "jobs:\n  a:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/checkout@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # v1\n      - run: make\n";
+    let bumped = workflow
+        .replace("@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # v1", "@dddddddddddddddddddddddddddddddddddddddd # v2")
+        .replace("ubuntu-24.04", "ubuntu-26.04");
     assert_eq!(workflow_shape(&lines(workflow)), workflow_shape(&lines(&bumped)));
     for other in [
         workflow.replace("make", "true"),
         workflow.replace("actions/checkout", "evil/checkout"),
         format!("{workflow}      - run: x\n"),
+        workflow.replace(" # v1", " # v1\r        continue-on-error: true"),
+        workflow.replace(" # v1", " # v1 $Format:%n$"),
+        workflow.replace("@aaaa", "@main-aaaa"),
+        workflow.replace("ubuntu-24.04", "ubuntu-24.04\r    if: false"),
+        workflow.replace("ubuntu-24.04", "macos-15"),
+        workflow.replace("ubuntu-24.04", "self-hosted"),
     ] {
         assert_ne!(workflow_shape(&lines(workflow)), workflow_shape(&lines(&other)), "{other}");
     }
@@ -388,4 +396,12 @@ fn a_workflow_keeps_its_shape_over_a_version_bump_and_a_move_to_another_runner()
         measured(&[(".github/workflows/ci.yml", workflow), (".github/workflows/gate.yml", "# runs slopgate\n")]);
     assert_eq!(named.of("gate_workflow").len(), 1);
     assert_eq!(named.of("gate_workflow")[0].file, ".github/workflows/gate.yml");
+    let actions = measured(&[
+        (".github/actions/zizmor/action.yml", workflow),
+        (".github/actions/gate/action.yml", "# runs slopgate\n"),
+        (".github/actions/slopgate/action.yaml", workflow),
+        ("docs/slopgate.yml", "# runs slopgate\n"),
+    ]);
+    let files: Vec<&str> = actions.of("gate_workflow").iter().map(|item| item.file.as_str()).collect();
+    assert_eq!(files, [".github/actions/gate/action.yml", ".github/actions/slopgate/action.yaml"]);
 }

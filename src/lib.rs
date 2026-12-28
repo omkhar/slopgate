@@ -98,8 +98,11 @@ re!(
     LINT_SECTION,
     r"^\[+\s*((tool[.:])?(ruff|mypy|pylint|pyright|bandit|flake8|pycodestyle|pydocstyle|coverage|vulture)\b|(workspace\.)?lints\b)"
 );
-re!(PIN, r"^(\s*-?\s*uses:\s*[^@\s]+)@.*$");
-re!(RUNNER, r"^(\s*runs-on:).*$");
+// Only a full commit with a plain version comment, and only a label of an Ubuntu runner. Anything else stays in the shape.
+re!(PIN, r"^(\s*-?\s*uses:\s*[^@\s]+)@[0-9a-f]{40}(?: +# *v?[0-9][0-9A-Za-z.+-]*)?$");
+re!(RUNNER, r"^(\s*runs-on:) +ubuntu-[0-9a-z.-]+$");
+/// The gate can hold its pins in this composite action, so each file in it belongs to the gate.
+const GATE_ACTION: &str = ".github/actions/slopgate/";
 
 /// One thing that a metric counts. Two items are the same thing when their keys are equal.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -318,7 +321,9 @@ pub fn measure(root: &Path, tools: &Tools) -> Result<Measured> {
         for number in lint_config(&file.name, &file.lines) {
             add("lint_config", Item::at(&file.name, number + 1, file.lines[number].trim()));
         }
-        if file.name.starts_with(".github/workflows/") && file.lines.iter().any(|line| line.contains("slopgate")) {
+        let gate_place = file.name.starts_with(".github/workflows/") || file.name.starts_with(".github/actions/");
+        let named = || file.lines.iter().any(|line| line.contains("slopgate"));
+        if file.name.starts_with(GATE_ACTION) || (gate_place && named()) {
             let mut hasher = DefaultHasher::new();
             workflow_shape(&file.lines).hash(&mut hasher);
             add("gate_workflow", Item::at(&file.name, 0, &format!("workflow {:016x}", hasher.finish())));

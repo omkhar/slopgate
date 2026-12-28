@@ -73,8 +73,8 @@ cargo run --release -- measure /path/to/checkout
 
 A pull request can edit the workflow that gates it. There are two defences:
 
-- `gate_workflow` fails a pull request that changes the workflow and still runs the gate.
-- The [audit workflow](.github/workflows/audit.yml) of this repository compares the gate workflow of each gated repository with `consumer/slopgate.yml` every day. No pull request in a gated repository can change this job. It needs the `audit` environment with the secrets `AUDIT_APP_CLIENT_ID` and `AUDIT_APP_PRIVATE_KEY` of a GitHub App that can read the repositories, and the variable `AUDIT_REPOSITORIES` with their names, one on each line.
+- `gate_workflow` fails a pull request that changes the workflow and still runs the gate. It also reads each action in `.github/actions/` that names slopgate, and each file in `.github/actions/slopgate/`. It ignores a new version only when it is a full commit with a plain version comment, and a new runner only when it is an Ubuntu label.
+- The [audit workflow](.github/workflows/audit.yml) of this repository compares the gate workflow of each gated repository with `consumer/slopgate.yml` every day, and expects a supported version of slopgate. No pull request in a gated repository can change this job. It needs the `audit` environment with the secrets `AUDIT_APP_CLIENT_ID` and `AUDIT_APP_PRIVATE_KEY` of a GitHub App that can read the repositories, and the variable `AUDIT_REPOSITORIES` with their names, one on each line.
 
 ## Evals
 
