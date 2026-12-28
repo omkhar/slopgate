@@ -87,6 +87,16 @@ fn clean() -> Vec<(&'static str, Change)> {
                 ),
             )],
         ),
+        (
+            "gate action version bump",
+            vec![(
+                GATE_ACTION,
+                ACTION.replace(
+                    "@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # v1.0.0",
+                    "@dddddddddddddddddddddddddddddddddddddddd # v2.0.0",
+                ),
+            )],
+        ),
         ("gate on another runner", vec![(GATE_WORKFLOW, WORKFLOW.replace("ubuntu-24.04", "ubuntu-26.04"))]),
         (
             "simple calls in a row",

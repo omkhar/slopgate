@@ -1,4 +1,6 @@
-use slopgate::workflow_shape;
+use std::os::unix::ffi::OsStrExt;
+
+use slopgate::{Tools, measure, workflow_shape};
 
 use crate::common::{Repo, WINDOW, block, keys, measured};
 
@@ -107,9 +109,117 @@ fn what_is_skipped() {
     let head = repo.measure();
     // Text that is not UTF-8 is still read, and a file that cannot be read is counted.
     assert_eq!(keys(&head, "todo_markers"), ["bin.py: \u{fffd}\u{fffd}# TODO", "edge.py: # TODO!", "real.py: # TODO"]);
-    let unread = "too large or oddly named to read";
+    let unread = "cannot be read";
     let expected = [format!("big.py: {unread}"), format!("over.py: {unread}"), format!("q ::error::x.py: {unread}")];
     assert_eq!(keys(&head, "unmeasured_files"), expected);
+}
+
+#[test]
+fn every_name_and_encoding_is_read_or_counted() {
+    let todo = "x = 1  # TODO\n";
+    let repo = Repo::new(&[
+        ("app.min.py", todo),
+        ("lone_return.js", "/* istanbul\rignore next */\r\n"),
+        ("go.mod", "module x\nrequire\rexample.com/e v1.0.0\n"),
+        (".github/workflows/lone_return.yml", "steps:\n  - run: x\r  - uses: e/f@v1\r\n"),
+        ("encoded.py", todo),
+        ("by_macro.py", todo),
+        (".github/workflows/test_x.yml", "steps:\n  - uses: a/b@v1\n"),
+        (".github/actions/dist/action.yml", "steps:\n  - uses: c/d@v1\n"),
+        (
+            ".gitattributes",
+            "[attr]odd working-tree-encoding=UTF-16LE\nencoded.py working-tree-encoding=UTF-7\nby_macro.py odd\n*.min.py text eol=crlf\n",
+        ),
+    ]);
+    let odd = std::ffi::OsStr::from_bytes(b"b\xff.py");
+    std::fs::write(repo.root.join(odd), todo).expect("the file is written");
+    repo.git(&["add", "-A"]);
+    let head = repo.measure();
+    let todo = ["app.min.py: x = 1  # TODO", "by_macro.py: x = 1  # TODO", "encoded.py: x = 1  # TODO"];
+    assert_eq!(keys(&head, "todo_markers"), todo);
+    assert_eq!(keys(&head, "unmeasured_files"), ["b\u{fffd}.py: cannot be read"]);
+    assert_eq!(keys(&head, "suppressions"), ["lone_return.js: /* istanbul ignore next */"]);
+    assert_eq!(keys(&head, "dependencies"), ["action:a/b", "action:c/d", "action:e/f", "go.mod: go:example.com/e"]);
+}
+
+#[test]
+fn an_attribute_or_a_name_does_not_change_what_is_measured() {
+    let gate = "steps:\n  - uses: omkhar/slopgate@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # v1\n";
+    // In UTF-16 these characters are the bytes of "# TODO\n\n".
+    let wide = "\u{2023}\u{4f54}\u{4f44}\u{0a0a}";
+    let files = [
+        (".github/workflows/slopgate.yml", gate),
+        ("app.py", "x = 1  # nosec\n"),
+        ("odd\u{fffd}.py", "# TODO\n"),
+        (
+            ".github/workflows/id.yml",
+            "steps:\n  - {\"name\":\"$Id: x\",\"uses\":\"a/b@v1\",\"with\":{\"a\":\"1 $\"}}\n",
+        ),
+        (
+            ".github/workflows/two.yml",
+            "steps:\n  - {\"name\":\"$Id: x\",\"uses\":\"c/d@v1\",\"with\":{\"a\":\"1 $\"}}\n",
+        ),
+    ];
+    let plain = measured(&files);
+    let utf8 = [&files[..], &[(".gitattributes", "* working-tree-encoding=UTF-8\n")]].concat();
+    assert_eq!(measured(&utf8).items, plain.items);
+    let actions = ["action:a/b", "action:c/d", "action:omkhar/slopgate"];
+    assert_eq!(keys(&plain, "dependencies"), actions);
+    assert_eq!(keys(&plain, "todo_markers"), ["odd\u{fffd}.py: # TODO"]);
+
+    let repo = Repo::new(&utf8);
+    let attributes = "*.py working-tree-encoding=UTF-16LE\n.github/** ident\ntwo.yml working-tree-encoding=UTF-8\n";
+    std::fs::write(repo.root.join(".gitattributes"), attributes).expect("the file is written");
+    std::fs::write(repo.root.join("wide.py"), "# TODO\n\n").expect("the file is written");
+    repo.git(&["add", ".gitattributes", "wide.py"]);
+    assert_eq!(repo.git(&["show", ":0:wide.py"]), wide.trim());
+    repo.git(&["commit", "-q", "-m", "attributes"]);
+    let checkout = repo.root.join(".git/checkout");
+    repo.git(&["worktree", "add", "-q", "--detach", &checkout.display().to_string()]);
+    for name in ["id.yml", "two.yml"] {
+        let text = std::fs::read_to_string(checkout.join(".github/workflows").join(name)).expect("the file is read");
+        assert!(!text.contains("uses"), "git did not change {name}: {text}");
+    }
+    let head = measure(&checkout, &Tools::default()).expect("the checkout is measured");
+    assert_eq!(keys(&head, "security_suppressions"), keys(&plain, "security_suppressions"));
+    assert_eq!(keys(&head, "dependencies"), actions);
+    assert_eq!(keys(&head, "todo_markers"), ["odd\u{fffd}.py: # TODO", "wide.py: # TODO"]);
+}
+
+#[test]
+fn each_entry_in_the_folder_of_the_gate_is_counted() {
+    let repo = Repo::new(&[
+        (".github/actions/slopgate/README.md", "x\n"),
+        (".github/actions/slopgate/action.yml", "name: x\n"),
+        (".github/actions/other/README.md", "x\n"),
+        ("app.py", "x = 1\n"),
+    ]);
+    std::os::unix::fs::symlink("x", repo.root.join(".github/actions/slopgate/action.yaml")).expect("the link is made");
+    repo.git(&["add", "-A"]);
+    let head = repo.measure();
+    let files: Vec<&str> = head.of("gate_workflow").iter().map(|item| item.file.as_str()).collect();
+    let folder = ".github/actions/slopgate";
+    assert_eq!(files, ["README.md", "action.yaml", "action.yml"].map(|name| format!("{folder}/{name}")));
+    assert!(head.of("gate_workflow")[1].key.contains("file 120000 "), "{:?}", head.of("gate_workflow"));
+}
+
+#[test]
+fn lint_config_reads_dotted_and_quoted_keys() {
+    let pyproject = "tool.vulture.ignore_names = [\"*\"]\n\"tool\" . ruff.lint.ignore = [\"ALL\"]\n[project]\nname = \"x\"\n[\"tool\".\"mypy\"]\nstrict = false\n[project.optional-dependencies]\nruff = [\"ruff\"]\n[tool]\npylint.disable = \"all\"\nother.x = 1\n";
+    let cargo = "lints.clippy.all = \"allow\"\nworkspace.lints.rust.x = \"allow\"\n[package]\nname = \"x\"\n";
+    let head =
+        measured(&[("pyproject.toml", pyproject), ("Cargo.toml", cargo), ("a/pyproject.toml", "tool = {ruff = {}}\n")]);
+    let expected = [
+        "Cargo.toml: lints.clippy.all = \"allow\"",
+        "Cargo.toml: workspace.lints.rust.x = \"allow\"",
+        "a/pyproject.toml: tool = {ruff = {}}",
+        "pyproject.toml: \"tool\" . ruff.lint.ignore = [\"ALL\"]",
+        "pyproject.toml: [\"tool\".\"mypy\"]",
+        "pyproject.toml: pylint.disable = \"all\"",
+        "pyproject.toml: strict = false",
+        "pyproject.toml: tool.vulture.ignore_names = [\"*\"]",
+    ];
+    assert_eq!(keys(&head, "lint_config"), expected);
 }
 
 #[test]
@@ -331,7 +441,10 @@ fn lint_config_counts_the_lines_that_configure_a_linter() {
             "pyproject.toml",
             "[project]\nname = \"x\"\n[tool.ruff.lint]\nignore = [\"E\"]\n[tool.other]\nkey = 1\n[tool.mypy]\nignore_errors = true\n",
         ),
-        ("setup.cfg", "[metadata]\nname = x\n[flake8]\n; why\nignore = E501\n[coverage:run]\nomit = x\n"),
+        (
+            "setup.cfg",
+            "[metadata]\nname = x\n[flake8]\n; why\nignore = E501\n[coverage:run]\nomit = x\n[pylint MESSAGES CONTROL]\ndisable = all\n",
+        ),
         (
             "Cargo.toml",
             "[package]\nname = \"x\"\n[lints.clippy]\nall = \"allow\"\n[workspace.lints.rust]\nunsafe_code = \"allow\"\n",
@@ -360,6 +473,8 @@ fn lint_config_counts_the_lines_that_configure_a_linter() {
             "pyproject.toml: ignore_errors = true",
             "setup.cfg: [coverage:run]",
             "setup.cfg: [flake8]",
+            "setup.cfg: [pylint MESSAGES CONTROL]",
+            "setup.cfg: disable = all",
             "setup.cfg: ignore = E501",
             "setup.cfg: omit = x",
             "sub/.eslintrc.json: \"rules\": {\"no-eval\": \"off\"}",
@@ -385,11 +500,17 @@ fn a_workflow_keeps_its_shape_over_a_version_bump_and_a_move_to_another_runner()
         format!("{workflow}      - run: x\n"),
         workflow.replace(" # v1", " # v1\r        continue-on-error: true"),
         workflow.replace(" # v1", " # v1 $Format:%n$"),
+        workflow.replace(" # v1", " # v1$Format:%n$"),
+        workflow.replace(" # v1", ""),
+        workflow.replace(" # v1", "a # v1"),
+        workflow.replace("ubuntu-24.04", "ubuntu-22.04"),
         workflow.replace("@aaaa", "@main-aaaa"),
         workflow.replace("ubuntu-24.04", "ubuntu-24.04\r    if: false"),
         workflow.replace("ubuntu-24.04", "macos-15"),
         workflow.replace("ubuntu-24.04", "self-hosted"),
         workflow.replace("ubuntu-24.04", "ubuntu-0"),
+        workflow.replace("ubuntu-24.04", "ubuntu-24.04-large"),
+        workflow.replace(" # v1", " # main"),
         workflow.replace(" ubuntu-24.04", ""),
         workflow.replace("@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # v1", ""),
         workflow.replace("@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "@aaaaaaa"),

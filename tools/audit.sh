@@ -25,7 +25,7 @@ same() { # same TEMPLATE FILE: they differ only in versions and runners
 
 released() { # released FILE: its version of actions/checkout is the release that the comment names
   local pin version commit
-  read -r pin version < <(sed -nE 's/^.* actions\/checkout@([0-9a-f]{40}) +# *(v[0-9.]+)$/\1 \2/p' "$1") &&
+  read -r pin version < <(sed -nE 's/^.* actions\/checkout@([0-9a-f]{40}) +# *(v[0-9.]+)\r?$/\1 \2/p' "$1") &&
     commit="$(api "repos/actions/checkout/commits/tags/${version}" --jq .sha)" && [[ "${commit}" == "${pin}" ]]
 }
 
@@ -45,7 +45,7 @@ number=0
 for repository in ${REPOSITORIES}; do
   number=$((number + 1))
   api_path="repos/${GITHUB_REPOSITORY_OWNER}/${repository}"
-  if head="$(api "${api_path}/commits/heads/main" --jq .sha)" && intact; then
+  if branch="$(api "${api_path}" --jq .default_branch)" && head="$(api "${api_path}/commits/heads/${branch}" --jq .sha)" && intact; then
     echo "repository ${number}: intact"
   else
     echo "::error::repository ${number}: the gate is missing or cannot be read, differs from consumer/ or uses a version that is not supported"

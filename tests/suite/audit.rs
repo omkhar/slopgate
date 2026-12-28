@@ -69,9 +69,10 @@ impl Audit {
                 r#"fail() {{ echo "no answer for $path" >&2; exit 1; }}
 path=$2
 case "$path" in
-repos/o/gone/*) fail ;;
+repos/o/gone) fail ;;
 repos/actions/checkout/commits/tags/v*) echo {release} ;;
-*/commits/heads/main) echo c0ffee ;;
+repos/o/one | repos/o/two | repos/o/partial) echo trunk ;;
+*/commits/heads/trunk) echo c0ffee ;;
 */git/trees/c0ffee?recursive=1)
   printf '{{"tree":[{{"path":"x/.github/workflows/slopgate.yml","mode":"100644"}},{{"path":".github/workflows/slopgate.yml","mode":"%s"}}]}}' {mode} | jq -r "$4" ;;
 */contents/.github/workflows/slopgate.yml?ref=c0ffee) {workflow} ;;
@@ -82,8 +83,9 @@ esac"#
         let script = self.repo.script("audit.sh", "");
         std::fs::write(&script, &self.script).expect("the script is written");
         let path = format!("{}:{}", self.repo.root.join(".git/bin").display(), std::env::var("PATH").expect("a PATH"));
-        let mut command = Command::new(script);
-        command.arg(env!("CARGO_BIN_EXE_slopgate")).current_dir(&self.repo.root).env("PATH", path);
+        // A file that was just written cannot be executed while another thread forks; a shell can read it.
+        let mut command = Command::new("bash");
+        command.arg(script).arg(env!("CARGO_BIN_EXE_slopgate")).current_dir(&self.repo.root).env("PATH", path);
         command.env("GITHUB_REPOSITORY_OWNER", "o").env("REPOSITORIES", repositories).output().expect("the audit runs")
     }
 }
