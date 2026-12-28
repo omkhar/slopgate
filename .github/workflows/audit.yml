@@ -47,13 +47,14 @@ jobs:
           client-id: ${{ secrets.AUDIT_APP_CLIENT_ID }}
           private-key: ${{ secrets.AUDIT_APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
+          repositories: ${{ vars.AUDIT_REPOSITORIES }}
           permission-contents: read
 
       - name: Compare the gate workflow of each repository with the template
         if: steps.secrets.outputs.present == 'true'
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
-          # The names of the gated repositories, separated by spaces. Some are private, so the list is not in this file.
+          # The names of the gated repositories, one on each line. Some are private, so the list is not in this file.
           REPOSITORIES: ${{ vars.AUDIT_REPOSITORIES }}
         run: |
           cargo build --release --locked --quiet
