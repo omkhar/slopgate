@@ -4,7 +4,11 @@ use std::collections::BTreeSet;
 
 use toml::{Table, Value};
 
-re!(ACTION, r#"^\s*-?\s*uses:\s*["']?([^@\s"']+)@"#);
+// The key can be quoted and can sit in a flow mapping. A container image is an action too.
+re!(
+    ACTION,
+    r#"(?:^\s*(?:-\s+)*|[{,]\s*)["']?uses["']?\s*:\s*["']?(?:(docker://[^\s"'@,}]+?)(?::[^\s"'/@]*)?(?:[\s"',}]|$)|([^@\s"']+)@)"#
+);
 re!(REQUIREMENT, r"^[A-Za-z0-9][A-Za-z0-9._-]*");
 re!(REQUIREMENTS_FILE, r"(requirements|constraints)[^/]*\.(txt|in)$|(^|/)requirements/[^/]+\.(txt|in)$");
 re!(INDIRECT, r"//\s*indirect");
@@ -95,7 +99,8 @@ pub fn dependencies(name: &str, lines: &[String]) -> BTreeSet<String> {
         "Cargo.toml" => cargo(&text()).unwrap_or_default(),
         _ if REQUIREMENTS_FILE.is_match(name) => lines.iter().filter_map(|line| pip(line)).collect(),
         _ if format!("/{name}").contains("/workflows/") || matches!(base, "action.yml" | "action.yaml") => {
-            lines.iter().filter_map(|line| ACTION.captures(line)).map(|found| format!("action:{}", &found[1])).collect()
+            let found = lines.iter().flat_map(|line| ACTION.captures_iter(line));
+            found.filter_map(|found| Some(format!("action:{}", found.get(1).or(found.get(2))?.as_str()))).collect()
         }
         _ => BTreeSet::new(),
     }

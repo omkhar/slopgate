@@ -175,8 +175,13 @@ fn an_analyser_replaces_the_name_matching_for_its_language() {
 
 #[test]
 fn deadcode_runs_without_cgo_in_each_module_that_has_code() {
-    let repo =
-        Repo::new(&[("engine/go.mod", "module x\n"), ("engine/a.go", "package a\n"), ("tools/go.mod", "module t\n")]);
+    let repo = Repo::new(&[
+        ("engine/go.mod", "module x\n"),
+        ("engine/a.go", "package a\n"),
+        ("tools/go.mod", "module t\n"),
+        ("a.go", "package b\n"),
+        ("x.yml", "a: 1\n"),
+    ]);
     let tool =
         repo.script("deadcode", "echo \"a.go:1:1: unreachable func: in-$(basename \"$PWD\")-cgo-$CGO_ENABLED-$1\"");
     let head = measure(&repo.root, &Tools { deadcode: Some(tool), vulture: None }).expect("the checkout is measured");
@@ -211,7 +216,7 @@ fn an_analyser_that_fails_on_the_pull_request_alone_fails_the_gate() {
 #[test]
 fn a_control_character_in_a_line_cannot_forge_a_workflow_command() {
     let repo = base();
-    repo.commit(&[("a.py", "# TODO x\r::error file=a.py::FORGED\u{1b}[31m\n")], "change");
+    repo.commit(&[("a.py", "# TODO x\u{1}::error file=a.py::FORGED\u{1b}[31m\n")], "change");
     let out = stdout(&repo.ci(&repo.base_sha, "pull_request"));
     assert!(out.contains("- `todo_markers` a.py: # TODO x ::error file=a.py::FORGED [31m\n"), "{out:?}");
     assert!(!out.contains(['\r', '\u{1b}']));
@@ -296,9 +301,14 @@ fn command_line() {
 #[test]
 fn same_workflow() {
     let repo = base();
-    let workflow = "jobs:\n  a:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: omkhar/slopgate@abc # v1\n";
+    let workflow = "jobs:\n  a:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: omkhar/slopgate@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # v1\n";
     repo.write("a.yml", workflow);
-    repo.write("b.yml", &workflow.replace("@abc # v1", "@def # v2").replace("ubuntu-24.04", "ubuntu-26.04-arm"));
+    repo.write(
+        "b.yml",
+        &workflow
+            .replace("@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # v1", "@dddddddddddddddddddddddddddddddddddddddd # v2")
+            .replace("ubuntu-24.04", "ubuntu-26.04-arm"),
+    );
     repo.write("c.yml", &format!("{workflow}        continue-on-error: true\n"));
     assert_eq!(code(&repo.run(&["same-workflow", "a.yml", "b.yml"], &[])), 0);
     assert_eq!(code(&repo.run(&["same-workflow", "a.yml", "c.yml"], &[])), 1);

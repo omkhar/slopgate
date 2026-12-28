@@ -5,6 +5,7 @@
 //! manifest is parsed, how the base and the trailers are found. A rule that no
 //! test pins is a rule to delete.
 
+mod audit;
 mod common;
 mod gate;
 mod manifests;

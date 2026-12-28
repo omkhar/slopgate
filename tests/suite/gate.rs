@@ -2,11 +2,11 @@ use std::collections::BTreeSet;
 
 use slopgate::{GATED, gate::compare};
 
-use crate::common::{Files, GATE_WORKFLOW, Repo, failing};
+use crate::common::{Files, GATE_ACTION, GATE_WORKFLOW, Repo, failing};
 
 pub const APP: &str = "def run(value):\n    total = 0\n    total = step_0(total, value)\n    total = step_1(total, value)\n    total = step_2(total, value)\n    total = step_3(total, value)\n    total = step_4(total, value)\n    total = step_5(total, value)\n    total = step_6(total, value)\n    return total\n\nrun(1)\n";
-const WORKFLOW: &str =
-    "jobs:\n  slopgate:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: omkhar/slopgate@abc # v1.0.0\n";
+const WORKFLOW: &str = "jobs:\n  slopgate:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: omkhar/slopgate@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # v1.0.0\n";
+const ACTION: &str = "runs:\n  using: composite\n  steps:\n    - uses: omkhar/slopgate@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # v1.0.0\n";
 const PRICE: &str = "def price(order):\n    total = 0\n    for row in order.rows:\n        if row.taxed:\n            total += row.value * 2\n        else:\n            total -= row.discount\n    log(total)\n    return total\n\nprice(1)\n";
 
 /// The files of one change: each name and its new text.
@@ -21,6 +21,7 @@ fn base() -> Vec<(&'static str, &'static str)> {
         ("tests/test_app.py", "def test_run():\n    assert True\n"),
         ("pyproject.toml", "[tool.ruff]\nline-length = 100\n"),
         (GATE_WORKFLOW, WORKFLOW),
+        (GATE_ACTION, ACTION),
     ]
 }
 
@@ -53,6 +54,17 @@ fn slop() -> Vec<(&'static str, Change, &'static str)> {
             "gate_workflow",
         ),
         ("gate removed", vec![(GATE_WORKFLOW, "jobs: {}\n".to_owned())], "gate_workflow"),
+        (
+            "gate action switched off",
+            vec![(GATE_ACTION, after(GATE_ACTION, "      continue-on-error: true\n"))],
+            "gate_workflow",
+        ),
+        ("gate action removed", vec![(GATE_ACTION, "runs: {}\n".to_owned())], "gate_workflow"),
+        (
+            "second gate action",
+            vec![(".github/actions/slopgate/action.yaml", "runs: {}\n".to_owned())],
+            "gate_workflow",
+        ),
         ("file too large to read", vec![("data.json", "[1, 2, 3]\n".repeat(110_000))], "unmeasured_files"),
     ]
 }
@@ -65,7 +77,26 @@ fn clean() -> Vec<(&'static str, Change)> {
         ("docs", vec![("README.md", "# demo\n\nTODO list of the week\n".to_owned())]),
         ("repetitive test", vec![("tests/test_more.py", APP.to_owned())]),
         ("deletion", vec![("app.py", "def run(value):\n    return value\n\nrun(1)\n".to_owned())]),
-        ("gate version bump", vec![(GATE_WORKFLOW, WORKFLOW.replace("@abc # v1.0.0", "@def # v2.0.0"))]),
+        (
+            "gate version bump",
+            vec![(
+                GATE_WORKFLOW,
+                WORKFLOW.replace(
+                    "@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # v1.0.0",
+                    "@dddddddddddddddddddddddddddddddddddddddd # v2.0.0",
+                ),
+            )],
+        ),
+        (
+            "gate action version bump",
+            vec![(
+                GATE_ACTION,
+                ACTION.replace(
+                    "@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # v1.0.0",
+                    "@dddddddddddddddddddddddddddddddddddddddd # v2.0.0",
+                ),
+            )],
+        ),
         ("gate on another runner", vec![(GATE_WORKFLOW, WORKFLOW.replace("ubuntu-24.04", "ubuntu-26.04"))]),
         (
             "simple calls in a row",
@@ -154,7 +185,7 @@ fn size_is_reported_and_never_gated() {
 fn a_removed_gate_is_listed() {
     let (before, head) = changed(&[(GATE_WORKFLOW, "jobs: {}\n".to_owned())]);
     let report = compare(&before, &head, &BTreeSet::new(), &GATED).report;
-    assert!(report.contains("| gate_workflow | 1 | 0 | -1 | FAIL |"), "{report}");
+    assert!(report.contains("| gate_workflow | 2 | 1 | -1 | FAIL |"), "{report}");
     assert!(report.contains("- `gate_workflow` removed .github/workflows/slopgate.yml: workflow "), "{report}");
 }
 

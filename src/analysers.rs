@@ -52,7 +52,8 @@ fn output(command: &mut Command, good: &[i32]) -> Option<String> {
 /// Functions that no `main` package reaches, in each module that has Go code.
 fn deadcode(tool: &Path, root: &Path, files: &[Tracked]) -> Option<Vec<Item>> {
     let sources: BTreeSet<&str> = code(files, ".go").map(|file| file.name.as_str()).collect();
-    let modules = files.iter().filter(|file| file.kind != Kind::Test && file.name.rsplit('/').next() == Some("go.mod"));
+    let modules =
+        files.iter().filter(|file| file.kind == Kind::Config && file.name.rsplit('/').next() == Some("go.mod"));
     let mut found = Vec::new();
     for module in modules {
         let dir = module.name.strip_suffix("go.mod").unwrap_or_default();

@@ -60,8 +60,10 @@ const KEYWORDS: [&str; 44] = [
 
 re!(
     SKIP,
-    r"(^|/)(vendor|node_modules|third_party|dist|target)/|\.min\.|(^|/)(go\.sum|package-lock\.json|[^/]*\.lock)$"
+    r"(^|/)(vendor|node_modules|third_party|dist|target)/|\.min\.(js|css)$|(^|/)(go\.sum|package-lock\.json|[^/]*\.lock)$"
 );
+/// GitHub runs what is in here, so no name in it is a test path or is skipped.
+const GITHUB: &str = ".github/";
 // A name with a control character could forge a workflow command in the log.
 re!(CONTROL, r"[\x00-\x1f\x7f]");
 re!(
@@ -98,8 +100,19 @@ re!(
     LINT_SECTION,
     r"^\[+\s*((tool[.:])?(ruff|mypy|pylint|pyright|bandit|flake8|pycodestyle|pydocstyle|coverage|vulture)\b|(workspace\.)?lints\b)"
 );
-re!(PIN, r"^(\s*-?\s*uses:\s*[^@\s]+)@.*$");
-re!(RUNNER, r"^(\s*runs-on:).*$");
+// The same sections as dotted keys, and as keys of the `tool` table.
+re!(LINT_KEY, r"^(tool\.(ruff|mypy|pylint|pyright|bandit|coverage|vulture)[.=]|tool=|(workspace\.)?lints[.=])");
+re!(TOOL_KEY, r"^(ruff|mypy|pylint|pyright|bandit|coverage|vulture)[.=]");
+// Only a full commit with a plain version comment, and only a known label of an Ubuntu runner. Anything else stays in the shape.
+re!(PIN, r"^(\s*-?\s*uses:\s*[^@\s]+)@[0-9a-f]{40} +# *v?[0-9][0-9A-Za-z.+-]*$");
+re!(RUNNER, r"^(\s*runs-on:) +ubuntu-(?:latest|2[46]\.04(?:-arm)?)$");
+/// The gate can hold its pins in this composite action, so each file in it belongs to the gate.
+const GATE_ACTION: &str = ".github/actions/slopgate/";
+
+/// A control character in the text could forge a workflow command in the log, so each one becomes a space.
+fn printable(text: &str) -> String {
+    text.replace(char::is_control, " ")
+}
 
 /// One thing that a metric counts. Two items are the same thing when their keys are equal.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -111,9 +124,7 @@ pub struct Item {
 }
 
 impl Item {
-    /// A control character in the text could forge a workflow command in the log, so each one becomes a space.
     fn at(file: &str, line: usize, text: &str) -> Self {
-        let printable = |text: &str| text.replace(char::is_control, " ");
         Self { key: format!("{}: {}", printable(file), printable(text)), file: file.to_owned(), line }
     }
 }
@@ -145,6 +156,8 @@ impl Measured {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
+    /// The committed text of a file that git changes on checkout. The checked-out text is listed too.
+    Committed,
     Test,
     Code,
     Config,
@@ -164,37 +177,77 @@ struct Logic<'a> {
     tokens: usize,
 }
 
+/// The tracked files with an attribute that lets git change more than the line ends on checkout.
+fn converted(root: &Path, names: &[&str]) -> Result<BTreeSet<String>> {
+    let mut found = BTreeSet::new();
+    for names in names.chunks(500) {
+        let args = [&["check-attr", "--cached", "-z", "working-tree-encoding", "ident", "--"], names].concat();
+        let out = git(root, &args)?;
+        let fields: Vec<&str> = out.split('\0').collect();
+        let set = fields.as_chunks::<3>().0.iter().filter(|field| !["unspecified", "unset"].contains(&field[2]));
+        found.extend(set.map(|field| field[0].to_owned()));
+    }
+    Ok(found)
+}
+
 pub(crate) fn git(dir: &Path, args: &[&str]) -> Result<String> {
+    Ok(String::from_utf8_lossy(&git_bytes(dir, args)?).into_owned())
+}
+
+fn git_bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
     let out = Command::new("git").arg("-C").arg(dir).args(args).output()?;
     if !out.status.success() {
         return Err(format!("git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()).into());
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    Ok(out.stdout)
+}
+
+/// The lines without the mark that some editors put before the first.
+fn lines(bytes: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(bytes).trim_start_matches('\u{feff}').lines().map(str::to_owned).collect()
 }
 
 /// Each tracked text file worth reading, and the names of the files that should be read and cannot be.
 fn tracked(root: &Path) -> Result<(Vec<Tracked>, Vec<String>)> {
     let (mut files, mut unmeasured) = (Vec::new(), Vec::new());
-    for name in git(root, &["ls-files", "-z"])?.split('\0').filter(|name| !name.is_empty()) {
+    let listed = git_bytes(root, &["ls-files", "-z"])?;
+    let raw: Vec<&[u8]> = listed.split(|byte| *byte == 0).filter(|name| !name.is_empty()).collect();
+    let names: Vec<String> = raw.iter().map(|name| String::from_utf8_lossy(name).into_owned()).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let converted = converted(root, &names)?;
+    for (name, raw) in names.into_iter().zip(raw) {
+        let github = name.starts_with(GITHUB);
+        if !github && SKIP.is_match(name) {
+            continue;
+        }
         let path = root.join(name);
-        let Ok(meta) = path.symlink_metadata() else { continue };
-        if SKIP.is_match(name) || !meta.is_file() {
+        // A name that is not UTF-8 was changed when it was read, so its file is not found.
+        let odd = CONTROL.is_match(name) || std::str::from_utf8(raw).is_err();
+        let meta = path.symlink_metadata();
+        if !odd && !meta.as_ref().is_ok_and(std::fs::Metadata::is_file) {
             continue;
         }
         let mut suffix =
             path.extension().map_or_else(String::new, |ext| format!(".{}", ext.to_string_lossy().to_lowercase()));
-        let test = TEST.is_match(name);
+        let test = !github && TEST.is_match(name);
         if !test && !SOURCE.contains(&suffix.as_str()) && !CONFIG.contains(&suffix.as_str()) {
             continue;
         }
         // A file that is not read could hide anything, so it is counted and never skipped in silence.
-        if CONTROL.is_match(name) || meta.len() > MAX_FILE_BYTES {
+        let small = meta.is_ok_and(|meta| meta.len() <= MAX_FILE_BYTES);
+        let Some(bytes) = (!odd && small).then(|| std::fs::read(&path).ok()).flatten() else {
             unmeasured.push(name.to_owned());
             continue;
+        };
+        // GitHub runs the committed text and a checkout holds the other, so both are read.
+        if converted.contains(name) {
+            let committed = git_bytes(root, &["cat-file", "blob", &format!(":0:{name}")])?;
+            if committed != bytes {
+                let (name, suffix) = (name.to_owned(), suffix.clone());
+                files.push(Tracked { name, suffix, kind: Kind::Committed, lines: lines(&committed) });
+            }
         }
-        let Ok(bytes) = std::fs::read(&path) else { continue };
-        let text = String::from_utf8_lossy(&bytes);
-        let lines: Vec<String> = text.trim_start_matches('\u{feff}').lines().map(str::to_owned).collect();
+        let lines = lines(&bytes);
         if suffix.is_empty() && lines.first().is_some_and(|line| line.starts_with("#!")) {
             ".sh".clone_into(&mut suffix);
         }
@@ -222,14 +275,19 @@ fn lint_config(name: &str, lines: &[String]) -> Vec<usize> {
     if !whole && !SECTIONED_LINT_FILES.contains(&base) {
         return Vec::new();
     }
-    let mut inside = whole;
+    let (mut inside, mut tool) = (whole, false);
     let mut found = Vec::new();
     for (number, line) in lines.iter().enumerate() {
         let text = line.trim();
+        // TOML allows quotes and blanks in a key.
+        let bare = text.replace(['"', '\'', ' ', '\t'], "");
         if !whole && text.starts_with('[') {
-            inside = LINT_SECTION.is_match(text);
+            // A blank can end the name of the linter, so the line is also read as it is.
+            inside = LINT_SECTION.is_match(&bare) || LINT_SECTION.is_match(text);
+            tool = bare.starts_with("[tool]");
         }
-        if inside && !text.is_empty() && !text.starts_with(['#', ';']) && !text.starts_with("//") {
+        let key = !whole && (LINT_KEY.is_match(&bare) || (tool && TOOL_KEY.is_match(&bare)));
+        if (inside || key) && !text.is_empty() && !text.starts_with(['#', ';']) && !text.starts_with("//") {
             found.push(number);
         }
     }
@@ -237,9 +295,13 @@ fn lint_config(name: &str, lines: &[String]) -> Vec<usize> {
 }
 
 /// A workflow without what a version bump or a move to another runner changes.
+/// The first character of each line tells a line that lost its version from a line that never had one.
 #[must_use]
 pub fn workflow_shape(lines: &[String]) -> String {
-    let shaped = lines.iter().map(|line| RUNNER.replace(&PIN.replace(line, "$1"), "$1").into_owned());
+    let shaped = lines.iter().map(|line| {
+        let kept = PIN.captures(line).or_else(|| RUNNER.captures(line));
+        kept.map_or_else(|| format!("={line}"), |kept| format!("~{}", &kept[1]))
+    });
     shaped.collect::<Vec<_>>().join("\n")
 }
 
@@ -299,7 +361,7 @@ pub fn measure(root: &Path, tools: &Tools) -> Result<Measured> {
     let mut measured = Measured::default();
     let mut add = |metric: &'static str, item: Item| measured.items.entry(metric).or_default().push(item);
     for name in &unmeasured {
-        add("unmeasured_files", Item::at(name, 0, "too large or oddly named to read"));
+        add("unmeasured_files", Item::at(name, 0, "cannot be read"));
     }
     let mut deps: BTreeMap<String, &str> = BTreeMap::new();
     let mut uses: HashMap<&str, usize> = HashMap::new();
@@ -307,18 +369,24 @@ pub fn measure(root: &Path, tools: &Tools) -> Result<Measured> {
     let mut defined: Vec<(&str, &Tracked, usize)> = Vec::new();
 
     for file in &files {
+        // YAML ends a line at a lone carriage return too.
+        let lines: Vec<String> = file.lines.iter().flat_map(|line| line.split('\r')).map(str::to_owned).collect();
         if file.kind != Kind::Test {
-            for dep in manifest::dependencies(&file.name, &file.lines) {
+            // Go reads a lone carriage return as a blank and YAML reads it as a line end, so both readings count.
+            let whole = manifest::dependencies(&file.name, &file.lines);
+            for dep in manifest::dependencies(&file.name, &lines).into_iter().chain(whole) {
                 // An action is one dependency however many workflows use it.
                 // A package counts once for each manifest that names it.
                 let key = if dep.starts_with("action:") { dep } else { format!("{}: {dep}", file.name) };
                 deps.entry(key).or_insert(&file.name);
             }
         }
-        for number in lint_config(&file.name, &file.lines) {
-            add("lint_config", Item::at(&file.name, number + 1, file.lines[number].trim()));
+        for number in lint_config(&file.name, &lines) {
+            add("lint_config", Item::at(&file.name, number + 1, lines[number].trim()));
         }
-        if file.name.starts_with(".github/workflows/") && file.lines.iter().any(|line| line.contains("slopgate")) {
+        let gate_place = file.name.starts_with(".github/workflows/") || file.name.starts_with(".github/actions/");
+        let named = || file.lines.iter().any(|line| line.contains("slopgate"));
+        if file.name.starts_with(GATE_ACTION) || (gate_place && named()) {
             let mut hasher = DefaultHasher::new();
             workflow_shape(&file.lines).hash(&mut hasher);
             add("gate_workflow", Item::at(&file.name, 0, &format!("workflow {:016x}", hasher.finish())));
@@ -333,7 +401,7 @@ pub fn measure(root: &Path, tools: &Tools) -> Result<Measured> {
                 add("todo_markers", Item::at(&file.name, number + 1, line.trim()));
             }
         }
-        if file.kind == Kind::Test {
+        if matches!(file.kind, Kind::Test | Kind::Committed) {
             continue;
         }
         for line in file.lines.iter().filter(|line| !is_comment(line.trim_start())) {
@@ -369,8 +437,17 @@ pub fn measure(root: &Path, tools: &Tools) -> Result<Measured> {
         }
     }
 
+    // A link, or a file that is not read, belongs to the gate too.
+    for entry in git(root, &["ls-files", "-s", "-z", "--", GATE_ACTION])?.split_terminator('\0') {
+        if let Some((blob, name)) = entry.split_once('\t')
+            && !files.iter().any(|file| file.name == name)
+        {
+            add("gate_workflow", Item::at(name, 0, &format!("file {blob}")));
+        }
+    }
+
     for (key, file) in deps {
-        add("dependencies", Item { key, file: file.to_owned(), line: 0 });
+        add("dependencies", Item { key: printable(&key), file: file.to_owned(), line: 0 });
     }
 
     let mut analysed: Vec<&str> = Vec::new();

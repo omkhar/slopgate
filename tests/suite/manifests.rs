@@ -150,6 +150,10 @@ fn workflow_actions() {
       - uses: ./local
       - uses: ../other
       - uses: docker://alpine:3
+      - uses: docker://ghcr.io/x/y@sha256:abc
+      - uses: docker://alpine:3.20@sha256:abc
+      - {name: x, uses: evil/flow@abc}
+      - \"uses\" : evil/quoted@abc
       - run: echo \"uses: fake/action@x\"
   y:
     uses: org/reusable/.github/workflows/z.yml@v1
@@ -158,6 +162,11 @@ fn workflow_actions() {
         "action:actions/cache",
         "action:actions/checkout",
         "action:actions/setup-go",
+        "action:docker://alpine",
+        "action:docker://alpine:3.20",
+        "action:docker://ghcr.io/x/y",
+        "action:evil/flow",
+        "action:evil/quoted",
         "action:org/reusable/.github/workflows/z.yml",
     ];
     for name in [".github/workflows/a.yml", "action.yml", ".github/actions/x/action.yaml"] {
@@ -184,13 +193,17 @@ fn a_manifest_that_does_not_parse_declares_nothing() {
 #[test]
 fn items_are_keyed_by_manifest_and_tests_declare_none() {
     let head = measured(&[
+        ("package.json", "{\"dependencies\": {\"z\\n::error::forged\": \"1\"}}"),
         ("a/requirements.txt", "requests\nrequests\n"),
         ("b/requirements.txt", "requests\n"),
         ("tests/requirements.txt", "left-pad\n"),
         ("testdata/package.json", "{bad"),
         ("tests/fixtures/go.mod", "require x v1\n"),
     ]);
-    assert_eq!(keys(&head, "dependencies"), ["a/requirements.txt: pip:requests", "b/requirements.txt: pip:requests"]);
+    assert_eq!(
+        keys(&head, "dependencies"),
+        ["a/requirements.txt: pip:requests", "b/requirements.txt: pip:requests", "package.json: npm:z ::error::forged"]
+    );
 }
 
 #[test]
