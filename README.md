@@ -47,6 +47,13 @@ A Dependabot pull request cannot carry a trailer.
 A bump that only changes a version passes without a person, also a bump of slopgate itself.
 A bump that adds an item, for example a new transitive pin in a pip-compile file, fails and needs a person.
 
+## Dependabot updates of this repository
+
+Each external action is pinned in `.github/actions/`, not in a workflow file.
+The [auto-merge workflow](.github/workflows/dependabot-auto-merge.yml) can then merge a passing update with the token of the job, and no stored key.
+It merges only a pull request that has nothing but signed Dependabot commits, and it starts `CI` and `zizmor` on `main` afterwards.
+It waits 20 minutes for the required check. If the check passes later, run the job again.
+
 ## Use it in a repository
 
 Copy [`consumer/slopgate.yml`](consumer/slopgate.yml) to `.github/workflows/slopgate.yml`.

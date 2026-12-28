@@ -1,0 +1,15 @@
+name: Install a tool
+description: Hold the pin outside the workflow files, so that the token of a job can merge its update.
+
+inputs:
+  tool:
+    description: The `tool` input of taiki-e/install-action.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Install a tool
+      uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+      with:
+        tool: ${{ inputs.tool }}
