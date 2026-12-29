@@ -1,0 +1,11 @@
+name: slopgate
+description: Hold the pins of the gate outside the workflow file, so that the token of a job can merge an update.
+runs:
+  using: composite
+  steps:
+    # The gate compares the merge commit with its base, so it needs the history.
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        fetch-depth: 0
+        persist-credentials: false
+    - uses: omkhar/slopgate@3b0ce5850a0d1a925780f784312ff0b10a225633 # v2.1.0
