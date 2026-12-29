@@ -17,23 +17,44 @@ macro_rules! re {
     };
 }
 
+/// A pattern of the additions, which takes a line or a piece.
+macro_rules! pattern {
+    ($name:ident, $pattern:expr) => {
+        static $name: std::sync::LazyLock<crate::piece::Pattern> =
+            std::sync::LazyLock::new(|| crate::piece::Pattern::new($pattern));
+    };
+}
+
 pub mod analysers;
+mod budget;
+mod copies;
 pub mod gate;
+mod hollow;
+mod idle;
 pub mod manifest;
+mod more;
+mod piece;
+mod quotes;
+mod unpinned;
+
+use budget::{Budget, KEPT, WORK};
 
 pub use analysers::Tools;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 /// The metrics that may not grow, in the order of the report.
-pub const GATED: [&str; 9] = [
+pub const GATED: [&str; 12] = [
     "security_suppressions",
     "suppressions",
     "lint_config",
     "todo_markers",
     "dependencies",
+    "unpinned_packages",
     "duplicate_lines",
     "orphan_definitions",
+    "hollow_tests",
+    "idle_code",
     "unmeasured_files",
     "gate_workflow",
 ];
@@ -43,6 +64,8 @@ pub const WINDOW: usize = 6;
 const SHAPE_TOKENS: usize = 24;
 const SHAPE_DISTINCT_LINES: usize = 5;
 const MAX_FILE_BYTES: u64 = 1 << 20;
+/// The work to read a file that version 2.1.0 does not read, with the git process that it can need.
+const LATE_FILE: usize = 5_000_000;
 
 const SOURCE: [&str; 11] = [".go", ".py", ".sh", ".bash", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".rs"];
 const CONFIG: [&str; 17] = [
@@ -91,7 +114,6 @@ re!(
 // Lines that carry no logic of their own: comments, imports, lone strings and lone brackets.
 re!(NOT_LOGIC, r#"^(#|//|/\*|\*|import\b|from\b|package\b|use\b|"[^"]*",?$|'[^']*',?$|[^A-Za-z0-9]*$)"#);
 re!(WORD, r"[A-Za-z_]\w*");
-re!(TOKEN, r#"[A-Za-z_]\w*|\d[\w.]*|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\S"#);
 re!(
     LINT_FILE,
     r"^\.?(shellcheckrc|golangci\.(ya?ml|toml|json)|ruff\.toml|flake8|pylintrc|mypy\.ini|pyrightconfig\.json|bandit(\.ya?ml)?|eslintrc(\.[a-z]+)?|eslintignore|eslint\.config\.[cm]?[jt]s|biome\.jsonc?|zizmor\.ya?ml|semgrepignore|gitleaksignore|gitleaks\.toml|trivyignore|hadolint\.ya?ml|yamllint(\.ya?ml)?|markdownlint(\.[a-z0-9-]+)?|markdownlintignore|clippy\.toml|staticcheck\.conf|actionlint\.ya?ml|codespellrc|stylelintrc(\.[a-z]+)?|osv-scanner\.toml)$"
@@ -109,6 +131,12 @@ re!(RUNNER, r"^(\s*runs-on:) +ubuntu-(?:latest|2[46]\.04(?:-arm)?)$");
 /// The gate can hold its pins in this composite action, so each file in it belongs to the gate.
 const GATE_ACTION: &str = ".github/actions/slopgate/";
 
+fn hash(of: impl Hash) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    of.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// A control character in the text could forge a workflow command in the log, so each one becomes a space.
 fn printable(text: &str) -> String {
     text.replace(char::is_control, " ")
@@ -118,6 +146,8 @@ fn printable(text: &str) -> String {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Item {
     pub key: String,
+    /// What a report shows in place of the key.
+    pub shown: Option<String>,
     pub file: String,
     /// The line in the file, from 1; 0 when the item has no single line.
     pub line: usize,
@@ -125,15 +155,38 @@ pub struct Item {
 
 impl Item {
     fn at(file: &str, line: usize, text: &str) -> Self {
-        Self { key: format!("{}: {}", printable(file), printable(text)), file: file.to_owned(), line }
+        let key = format!("{}: {}", printable(file), printable(text));
+        Self { key, shown: None, file: file.to_owned(), line }
+    }
+
+    /// The item of a file that should be read and is not.
+    fn unread(file: &str) -> Self {
+        Self::at(file, 0, "cannot be read")
+    }
+
+    /// What a report shows.
+    #[must_use]
+    pub fn text(&self) -> &str {
+        self.shown.as_deref().unwrap_or(&self.key)
     }
 }
 
 /// What `measure` found in one checkout.
 #[derive(Debug, Default)]
 pub struct Measured {
-    /// Each gated metric and its items, sorted.
+    /// The floor: each gated metric and its items, sorted, as version 2.1.0 finds them.
     pub items: BTreeMap<&'static str, Vec<Item>>,
+    /// The items that version 2.1.0 does not find. They are compared alone.
+    pub more: BTreeMap<&'static str, Vec<Item>>,
+    /// For a file with two texts, committed and checked out, the floor has the marks of both. Here are only the marks of
+    /// one text of each file, when some file has two.
+    plain: BTreeMap<&'static str, Vec<Item>>,
+    /// The copies in the tests behind the additions to `duplicate_lines`.
+    copies: Vec<copies::Copy>,
+    /// The names of the files that `copies` numbers.
+    copied_files: Vec<String>,
+    /// How often each line of logic stands in the tests.
+    texts: HashMap<u64, usize>,
     /// Lines of logic outside tests. It is reported and never gated.
     pub logic_lines: usize,
     /// The analysers that were asked for and could not run.
@@ -141,16 +194,43 @@ pub struct Measured {
 }
 
 impl Measured {
-    /// The items of one metric.
+    /// The items of the floor of one metric.
     #[must_use]
     pub fn of(&self, metric: &str) -> &[Item] {
         self.items.get(metric).map_or(&[], Vec::as_slice)
     }
 
-    /// The keys of the items of one metric.
+    /// The items of both lists of one metric. One that a report would show in the same way in both is here once.
+    #[must_use]
+    pub fn all(&self, metric: &str) -> Vec<&Item> {
+        let floor = self.of(metric);
+        let shown: BTreeSet<(&str, usize)> = floor.iter().map(|item| (item.text(), item.line)).collect();
+        let more = self.more.get(metric).into_iter().flatten();
+        let more = more.filter(|item| !shown.contains(&(item.text(), item.line)));
+        let mut all: Vec<&Item> = floor.iter().chain(more).collect();
+        all.sort_by_key(|item| (item.text(), item.line));
+        all
+    }
+
+    /// Give the additions of each renamed file its new name, so that they are compared with those of that file. A link
+    /// that moves to another folder points at another file, so it stays.
+    pub fn follow(&mut self, renames: &HashMap<String, String>) {
+        let folder = |name: &str| name.rsplit_once('/').map_or("", |(folder, _)| folder).to_owned();
+        for item in self.more.values_mut().flatten() {
+            let Some(name) = renames.get(&item.file) else { continue };
+            if let Some(rest) = item.key.strip_prefix(&printable(&item.file))
+                && (folder(name) == folder(&item.file) || !rest.contains(more::LINK))
+            {
+                item.key = format!("{}{rest}", printable(name));
+                name.clone_into(&mut item.file);
+            }
+        }
+    }
+
+    /// What a report shows of the items of one metric.
     #[must_use]
     pub fn keys(&self, metric: &str) -> Vec<&str> {
-        self.of(metric).iter().map(|item| item.key.as_str()).collect()
+        self.all(metric).into_iter().map(Item::text).collect()
     }
 }
 
@@ -161,31 +241,49 @@ pub(crate) enum Kind {
     Test,
     Code,
     Config,
+    /// A test of an unknown type in `.github/`. Version 2.1.0 does not read it, so it is no part of the floor.
+    Late,
 }
 
 pub(crate) struct Tracked {
     pub name: String,
     pub suffix: String,
     pub kind: Kind,
+    /// Whether the text starts with a byte order mark. The lines are without it.
+    pub marked: bool,
+    /// The hash of the bytes.
+    pub raw: u64,
     pub lines: Vec<String>,
+}
+
+impl Tracked {
+    fn size(&self) -> usize {
+        size_of(&self.lines)
+    }
+}
+
+/// The bytes of the lines, with one for each end.
+fn size_of(lines: &[String]) -> usize {
+    lines.iter().map(|line| line.len() + 1).sum()
 }
 
 struct Logic<'a> {
     number: usize,
     text: &'a str,
     shape: String,
-    tokens: usize,
+    tokens: Vec<&'a str>,
 }
 
-/// The tracked files with an attribute that lets git change more than the line ends on checkout.
-fn converted(root: &Path, names: &[&str]) -> Result<BTreeSet<String>> {
+/// The tracked files with an attribute that lets git change more than the line ends, on checkout or in an archive.
+fn converted(root: &Path, names: &[&str]) -> Result<BTreeSet<(String, String)>> {
     let mut found = BTreeSet::new();
     for names in names.chunks(500) {
-        let args = [&["check-attr", "--cached", "-z", "working-tree-encoding", "ident", "--"], names].concat();
+        let args =
+            [&["check-attr", "--cached", "-z", "working-tree-encoding", "ident", "export-subst", "--"], names].concat();
         let out = git(root, &args)?;
         let fields: Vec<&str> = out.split('\0').collect();
         let set = fields.as_chunks::<3>().0.iter().filter(|field| !["unspecified", "unset"].contains(&field[2]));
-        found.extend(set.map(|field| field[0].to_owned()));
+        found.extend(set.map(|field| (field[0].to_owned(), field[1].to_owned())));
     }
     Ok(found)
 }
@@ -202,14 +300,20 @@ fn git_bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
     Ok(out.stdout)
 }
 
-/// The lines without the mark that some editors put before the first.
-fn lines(bytes: &[u8]) -> Vec<String> {
-    String::from_utf8_lossy(bytes).trim_start_matches('\u{feff}').lines().map(str::to_owned).collect()
+/// Whether some editor put a mark before the first line, and the lines without it.
+fn lines(bytes: &[u8]) -> (bool, Vec<String>) {
+    let text = String::from_utf8_lossy(bytes);
+    let bare = text.trim_start_matches('\u{feff}');
+    (bare.len() < text.len(), bare.lines().map(str::to_owned).collect())
 }
 
-/// Each tracked text file worth reading, and the names of the files that should be read and cannot be.
-fn tracked(root: &Path) -> Result<(Vec<Tracked>, Vec<String>)> {
-    let (mut files, mut unmeasured) = (Vec::new(), Vec::new());
+/// Files that are not read, or not as they are, each with the reason.
+type Unread = Vec<(String, &'static str)>;
+
+/// Each tracked text file worth reading, the names of the files that should be read and cannot be, and those that
+/// version 2.1.0 passes in silence. What that version does not read comes out of `budget`.
+fn tracked(root: &Path, budget: &Budget) -> Result<(Vec<Tracked>, Vec<String>, Unread)> {
+    let (mut files, mut unmeasured, mut silent) = (Vec::new(), Vec::new(), Vec::new());
     let listed = git_bytes(root, &["ls-files", "-z"])?;
     let raw: Vec<&[u8]> = listed.split(|byte| *byte == 0).filter(|name| !name.is_empty()).collect();
     let names: Vec<String> = raw.iter().map(|name| String::from_utf8_lossy(name).into_owned()).collect();
@@ -224,43 +328,82 @@ fn tracked(root: &Path) -> Result<(Vec<Tracked>, Vec<String>)> {
         // A name that is not UTF-8 was changed when it was read, so its file is not found.
         let odd = CONTROL.is_match(name) || std::str::from_utf8(raw).is_err();
         let meta = path.symlink_metadata();
-        if !odd && !meta.as_ref().is_ok_and(std::fs::Metadata::is_file) {
+        // What a link points at may be read by no name.
+        let link = !odd && meta.as_ref().is_ok_and(std::fs::Metadata::is_symlink);
+        if !odd && !link && !meta.as_ref().is_ok_and(std::fs::Metadata::is_file) {
             continue;
         }
-        let mut suffix =
-            path.extension().map_or_else(String::new, |ext| format!(".{}", ext.to_string_lossy().to_lowercase()));
+        let mut suffix = suffix_of(name);
         let test = !github && TEST.is_match(name);
-        if !test && !SOURCE.contains(&suffix.as_str()) && !CONFIG.contains(&suffix.as_str()) {
+        let known = test || SOURCE.contains(&suffix.as_str()) || CONFIG.contains(&suffix.as_str());
+        if !known && !(github && TEST.is_match(name)) {
+            continue;
+        }
+        if link {
+            silent.push((name.to_owned(), "link"));
             continue;
         }
         // A file that is not read could hide anything, so it is counted and never skipped in silence.
         let small = meta.is_ok_and(|meta| meta.len() <= MAX_FILE_BYTES);
+        if !known && small && budget.work(LATE_FILE).is_none() {
+            continue;
+        }
         let Some(bytes) = (!odd && small).then(|| std::fs::read(&path).ok()).flatten() else {
-            unmeasured.push(name.to_owned());
+            if known {
+                unmeasured.push(name.to_owned());
+            } else {
+                silent.push((name.to_owned(), "in .github"));
+            }
             continue;
         };
+        _ = budget.work(4 * bytes.len());
+        if !known && budget.keep(4 * bytes.len()).is_none() {
+            continue;
+        }
+        let has = |attribute: &str| converted.contains(&(name.to_owned(), attribute.to_owned()));
+        // A runner can load an action from the archive, where git replaces each `$Format:...$` by text that is not read.
+        if has("export-subst") && manifest::is_manifest(name) && bytes.windows(8).any(|text| text == b"$Format:") {
+            silent.push((name.to_owned(), "archived"));
+        }
         // GitHub runs the committed text and a checkout holds the other, so both are read.
-        if converted.contains(name) {
+        if has("working-tree-encoding") || has("ident") {
             let committed = git_bytes(root, &["cat-file", "blob", &format!(":0:{name}")])?;
             if committed != bytes {
+                // Only the checked-out text is compared with other code. That is enough when the committed one has no letter.
+                let letters = committed.iter().any(u8::is_ascii_alphabetic);
+                if letters && has("working-tree-encoding") && SOURCE.contains(&suffix.as_str()) {
+                    silent.push((name.to_owned(), "encoded"));
+                }
+                let kind = if known { Kind::Committed } else { Kind::Late };
                 let (name, suffix) = (name.to_owned(), suffix.clone());
-                files.push(Tracked { name, suffix, kind: Kind::Committed, lines: lines(&committed) });
+                let (raw, (marked, lines)) = (hash(&committed), lines(&committed));
+                files.push(Tracked { name, suffix, kind, marked, raw, lines });
             }
         }
-        let lines = lines(&bytes);
+        let (marked, lines) = lines(&bytes);
         if suffix.is_empty() && lines.first().is_some_and(|line| line.starts_with("#!")) {
             ".sh".clone_into(&mut suffix);
         }
-        let kind = if test {
+        let kind = if !known {
+            Kind::Late
+        } else if test {
             Kind::Test
         } else if SOURCE.contains(&suffix.as_str()) {
             Kind::Code
         } else {
             Kind::Config
         };
-        files.push(Tracked { name: name.to_owned(), suffix, kind, lines });
+        files.push(Tracked { name: name.to_owned(), suffix, kind, marked, raw: hash(&bytes), lines });
     }
-    Ok((files, unmeasured))
+    Ok((files, unmeasured, silent))
+}
+
+fn suffix_of(name: &str) -> String {
+    Path::new(name).extension().map_or_else(String::new, |ext| format!(".{}", ext.to_string_lossy().to_lowercase()))
+}
+
+fn is_code(name: &str) -> bool {
+    SOURCE.contains(&suffix_of(name).as_str())
 }
 
 fn is_comment(text: &str) -> bool {
@@ -268,8 +411,8 @@ fn is_comment(text: &str) -> bool {
     text.starts_with("//") || text.starts_with("/*") || text.starts_with('*') || (text.starts_with('#') && !attribute)
 }
 
-/// The numbers, from 0, of the lines that configure a linter.
-fn lint_config(name: &str, lines: &[String]) -> Vec<usize> {
+/// The numbers, from 0, of the lines that configure a linter. The floor does not read `escapes` in a key.
+fn lint_config(name: &str, lines: &[String], escapes: bool) -> Vec<usize> {
     let base = name.rsplit('/').next().unwrap_or(name);
     let whole = LINT_FILE.is_match(base);
     if !whole && !SECTIONED_LINT_FILES.contains(&base) {
@@ -280,7 +423,7 @@ fn lint_config(name: &str, lines: &[String]) -> Vec<usize> {
     for (number, line) in lines.iter().enumerate() {
         let text = line.trim();
         // TOML allows quotes and blanks in a key.
-        let bare = text.replace(['"', '\'', ' ', '\t'], "");
+        let bare = if escapes { more::unescaped(text) } else { text.into() }.replace(['"', '\'', ' ', '\t'], "");
         if !whole && text.starts_with('[') {
             // A blank can end the name of the linter, so the line is also read as it is.
             inside = LINT_SECTION.is_match(&bare) || LINT_SECTION.is_match(text);
@@ -306,10 +449,10 @@ pub fn workflow_shape(lines: &[String]) -> String {
 }
 
 /// A line with each name and each literal replaced, so that a renamed copy has the same shape.
-fn shape(text: &str) -> (String, usize) {
-    let tokens: Vec<&str> = TOKEN
-        .find_iter(text)
-        .map(|token| match token.as_str() {
+fn shape(tokens: &[&str]) -> String {
+    let shaped: Vec<&str> = tokens
+        .iter()
+        .map(|token| match *token {
             word if KEYWORDS.contains(&word) => word,
             word if word.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') => "$",
             word if word.starts_with(|c: char| c.is_ascii_digit()) => "0",
@@ -317,7 +460,18 @@ fn shape(text: &str) -> (String, usize) {
             other => other,
         })
         .collect();
-    (tokens.join(" "), tokens.len())
+    shaped.join(" ")
+}
+
+/// The lines of logic of a file.
+fn logic_of(file: &Tracked) -> Vec<Logic<'_>> {
+    let rows = file.lines.iter().enumerate().map(|(number, line)| (number, line.trim()));
+    let rows = rows.filter(|(_, text)| !text.is_empty() && !NOT_LOGIC.is_match(text));
+    let line = |(number, text)| {
+        let tokens = quotes::tokens(text);
+        Logic { number: number + 1, text, shape: shape(&tokens), tokens }
+    };
+    rows.map(line).collect()
 }
 
 /// The (file, line of logic) pairs that sit in a block that occurs in two places.
@@ -349,7 +503,7 @@ fn copies<'a, K: Hash + Eq>(
 
 fn has_structure(block: &[Logic]) -> bool {
     let distinct: BTreeSet<&str> = block.iter().map(|row| row.shape.as_str()).collect();
-    distinct.len() >= SHAPE_DISTINCT_LINES && block.iter().map(|row| row.tokens).sum::<usize>() >= SHAPE_TOKENS
+    distinct.len() >= SHAPE_DISTINCT_LINES && block.iter().map(|row| row.tokens.len()).sum::<usize>() >= SHAPE_TOKENS
 }
 
 /// Measure the checkout at `root`. An analyser in `tools` replaces the name matching for its language.
@@ -357,18 +511,27 @@ fn has_structure(block: &[Logic]) -> bool {
 /// # Errors
 /// When git cannot list the files of `root`.
 pub fn measure(root: &Path, tools: &Tools) -> Result<Measured> {
-    let (files, unmeasured) = tracked(root)?;
+    measure_within(root, tools, WORK, KEPT)
+}
+
+/// The same, with another budget for the search beside the floor.
+///
+/// # Errors
+/// When git cannot list the files of `root`.
+pub fn measure_within(root: &Path, tools: &Tools, work: usize, kept: usize) -> Result<Measured> {
+    let budget = Budget::new(work, kept);
+    let (mut files, unmeasured, silent) = tracked(root, &budget)?;
     let mut measured = Measured::default();
     let mut add = |metric: &'static str, item: Item| measured.items.entry(metric).or_default().push(item);
     for name in &unmeasured {
-        add("unmeasured_files", Item::at(name, 0, "cannot be read"));
+        add("unmeasured_files", Item::unread(name));
     }
     let mut deps: BTreeMap<String, &str> = BTreeMap::new();
     let mut uses: HashMap<&str, usize> = HashMap::new();
     let mut logic: Vec<(&str, Vec<Logic>)> = Vec::new();
     let mut defined: Vec<(&str, &Tracked, usize)> = Vec::new();
 
-    for file in &files {
+    for file in files.iter().filter(|file| file.kind != Kind::Late) {
         // YAML ends a line at a lone carriage return too.
         let lines: Vec<String> = file.lines.iter().flat_map(|line| line.split('\r')).map(str::to_owned).collect();
         if file.kind != Kind::Test {
@@ -381,15 +544,14 @@ pub fn measure(root: &Path, tools: &Tools) -> Result<Measured> {
                 deps.entry(key).or_insert(&file.name);
             }
         }
-        for number in lint_config(&file.name, &lines) {
+        for number in lint_config(&file.name, &lines, false) {
             add("lint_config", Item::at(&file.name, number + 1, lines[number].trim()));
         }
         let gate_place = file.name.starts_with(".github/workflows/") || file.name.starts_with(".github/actions/");
         let named = || file.lines.iter().any(|line| line.contains("slopgate"));
         if file.name.starts_with(GATE_ACTION) || (gate_place && named()) {
-            let mut hasher = DefaultHasher::new();
-            workflow_shape(&file.lines).hash(&mut hasher);
-            add("gate_workflow", Item::at(&file.name, 0, &format!("workflow {:016x}", hasher.finish())));
+            let shape = hash(workflow_shape(&file.lines));
+            add("gate_workflow", Item::at(&file.name, 0, &format!("workflow {shape:016x}")));
         }
         for (number, line) in file.lines.iter().enumerate() {
             if SECURITY_SUPPRESSION.is_match(line) {
@@ -412,14 +574,7 @@ pub fn measure(root: &Path, tools: &Tools) -> Result<Measured> {
         if file.kind != Kind::Code {
             continue;
         }
-        let rows = file.lines.iter().enumerate().map(|(number, line)| (number, line.trim()));
-        let rows = rows.filter(|(_, text)| !text.is_empty() && !NOT_LOGIC.is_match(text));
-        let rows: Vec<Logic> = rows
-            .map(|(number, text)| {
-                let (shape, tokens) = shape(text);
-                Logic { number: number + 1, text, shape, tokens }
-            })
-            .collect();
+        let rows = logic_of(file);
         measured.logic_lines += rows.len();
         logic.push((&file.name, rows));
         for (number, line) in file.lines.iter().enumerate() {
@@ -440,14 +595,14 @@ pub fn measure(root: &Path, tools: &Tools) -> Result<Measured> {
     // A link, or a file that is not read, belongs to the gate too.
     for entry in git(root, &["ls-files", "-s", "-z", "--", GATE_ACTION])?.split_terminator('\0') {
         if let Some((blob, name)) = entry.split_once('\t')
-            && !files.iter().any(|file| file.name == name)
+            && !files.iter().any(|file| file.name == name && file.kind != Kind::Late)
         {
             add("gate_workflow", Item::at(name, 0, &format!("file {blob}")));
         }
     }
 
     for (key, file) in deps {
-        add("dependencies", Item { key: printable(&key), file: file.to_owned(), line: 0 });
+        add("dependencies", Item { key: printable(&key), shown: None, file: file.to_owned(), line: 0 });
     }
 
     let mut analysed: Vec<&str> = Vec::new();
@@ -475,6 +630,19 @@ pub fn measure(root: &Path, tools: &Tools) -> Result<Measured> {
         let (name, rows) = &logic[file];
         add("duplicate_lines", Item::at(name, rows[index].number, rows[index].text));
     }
+    // The rest needs the memory.
+    drop((logic, uses));
+    let entries = git(root, &["ls-files", "-s", "-z"])?;
+    let blobs = entries.split_terminator('\0').filter_map(|entry| entry.split_once('\t'));
+    let mut blobs: BTreeMap<&str, &str> = blobs.map(|(blob, name)| (name, blob)).collect();
+    for (name, blob) in &mut blobs {
+        // Another commit of a submodule is like another version of a package, unless GitHub runs what is in it.
+        // Its address is in `.gitmodules`, of which each edit counts.
+        if blob.starts_with("160000") && !name.starts_with(GITHUB) {
+            *blob = "160000";
+        }
+    }
+    more::find(&mut files, &silent, &blobs, budget, &mut measured);
 
     measured.items.values_mut().for_each(|found| found.sort());
     Ok(measured)

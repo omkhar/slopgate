@@ -62,6 +62,11 @@ jobs:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    # A large change has more than one job can try in its time.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
     steps:
       - name: Checkout
         uses: $/.github/actions/checkout
@@ -77,6 +82,7 @@ jobs:
       - name: Break each changed line and expect a test to fail
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
+          SHARD: ${{ matrix.shard }}/12
         run: |
           git diff "${BASE}...HEAD" >"${RUNNER_TEMP}/change.diff"
-          cargo mutants --no-shuffle --jobs 2 --timeout 300 --in-diff "${RUNNER_TEMP}/change.diff"
+          cargo mutants --no-shuffle --jobs 2 --timeout 300 --shard "${SHARD}" --in-diff "${RUNNER_TEMP}/change.diff"

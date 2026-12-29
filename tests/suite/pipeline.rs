@@ -1,4 +1,4 @@
-use slopgate::{Tools, measure};
+use slopgate::{Tools, gate::one_line, measure};
 
 use crate::common::{Files, NO_BASE, Repo, code, keys, path_text, stderr, stdout};
 use crate::gate::APP;
@@ -220,6 +220,14 @@ fn a_control_character_in_a_line_cannot_forge_a_workflow_command() {
     let out = stdout(&repo.ci(&repo.base_sha, "pull_request"));
     assert!(out.contains("- `todo_markers` a.py: # TODO x ::error file=a.py::FORGED [31m\n"), "{out:?}");
     assert!(!out.contains(['\r', '\u{1b}']));
+    // The runner reads this form anywhere in a line.
+    repo.commit(&[("b.py", "# TODO ##[error]x\n")], "change");
+    let run = [("SLOPGATE_BASE", repo.base_sha.as_str()), ("GITHUB_ACTIONS", "true")];
+    let old_form = stdout(&repo.run(&["ci"], &run));
+    assert!(
+        old_form.contains("- `todo_markers` b.py: # TODO # #[error]x\n") && !old_form.contains("##["),
+        "{old_form}"
+    );
     let summary = std::fs::read_to_string(repo.summary()).expect("the summary is written");
     assert!(!summary.contains(['\r', '\u{1b}']));
 }
@@ -351,4 +359,145 @@ fn the_real_analysers_find_dead_code() {
             "tool.py: unused",
         ]
     );
+}
+
+#[test]
+fn text_of_the_change_draws_nothing_in_the_summary() {
+    let repo = Repo::new(&[("a.py", "x = 1\n")]);
+    let mark = "| todo_markers | 0 | 0 | +0 | ok | <!-- `a` [b](c) @d https://e.example $$f$$ \u{2028}| x |";
+    repo.commit(&[("a.py", &format!("x = 1  # TODO {mark}\n"))], "change");
+    let out = repo.ci(&repo.base_sha, "pull_request");
+    assert!(stdout(&out).contains("- `todo_markers` a.py: x = 1  # TODO | todo_markers |"), "{}", stdout(&out));
+    let summary = std::fs::read_to_string(repo.summary()).expect("the summary is written");
+    let line = summary.lines().find(|line| line.starts_with("- `todo_markers`")).expect("the item is listed");
+    let shown = format!("a.py: x = 1  # TODO {mark}");
+    assert_eq!(line, format!("- `todo_markers` `` {shown} ``"), "one text in a fence that it does not hold");
+}
+
+#[test]
+fn a_file_with_another_name_is_compared_with_its_old_self() {
+    let lines: String = (0..30).map(|n| format!("total = step_{n}(total)\n")).collect();
+    let marked = format!("{lines}x = 1  # lgtm[x]\n");
+    let script = "#!/bin/sh\nset -eu\npip install ruff\n";
+    let test = format!("def test_a():\n    pass\n\ndef test_b():\n{}", lines.replace("total =", "    total ="));
+    let base = [("a.py", marked.as_str()), ("tests/test_a.py", &test), ("ci.sh", script)];
+    let run = |moves: &[(&str, &str)], files: Files| {
+        let repo = Repo::new(&base);
+        std::os::unix::fs::symlink("../x.py", repo.write("lib/y", "").with_file_name("l.py")).expect("a link is made");
+        let start = repo.commit(&[("web/y", "")], "a link");
+        for (old, new) in moves {
+            repo.git(&["mv", old, new]);
+        }
+        repo.commit(files, "change");
+        let out = repo.ci(&start, "pull_request");
+        (code(&out), stdout(&out))
+    };
+    let moves = [("a.py", "lib/b.py"), ("tests/test_a.py", "tests/test_b.py"), ("ci.sh", "setup.sh")];
+    let (code, text) = run(&moves, &[]);
+    assert_eq!(code, 0, "{text}");
+    assert_eq!(run(&moves[..1], &[("lib/b.py", &marked.replace("x = 1 ", "y = 2 "))]).0, 0, "nearly the same");
+    // What is new in the file is new, and so is a copy.
+    let more = format!("{marked}y = 2  # codeql[y]\n");
+    let (code, text) = run(&moves[..1], &[("lib/b.py", &more)]);
+    assert!(
+        code == 1 && text.contains("- `security_suppressions` lib/b.py: y = 2") && !text.contains("lgtm"),
+        "{text}"
+    );
+    assert_eq!(run(&[], &[("setup.sh", script)]).0, 1, "a copy");
+    // A link that moves points at another file, unless it stays in its folder.
+    assert_eq!(run(&[("lib/l.py", "lib/m.py")], &[]).0, 0);
+    let (code, text) = run(&[("lib/l.py", "web/l.py")], &[]);
+    assert!(code == 1 && text.contains("- `unmeasured_files` web/l.py"), "{text}");
+}
+
+#[test]
+fn a_report_names_a_bounded_number_of_items() {
+    let marks = "x = 1  # noqa\n".repeat(1001);
+    let long = format!("x = 1  # TODO {}\n", "a".repeat(5000));
+    let repo = Repo::new(&[("a.py", "x = 1\n")]);
+    repo.commit(&[("a.py", &marks), ("b.py", &long)], "change");
+    let out = repo.ci(&repo.base_sha, "pull_request");
+    let text = stdout(&out);
+    assert_eq!(code(&out), 1);
+    assert!(text.contains("| suppressions | 0 | 1001 | +1001 | FAIL |"), "the verdict counts all");
+    assert_eq!(text.lines().filter(|line| line.starts_with("- `suppressions` a.py")).count(), 1000);
+    assert!(text.contains("- `suppressions` and 1 more\n"));
+    assert!(text.lines().all(|line| line.len() < 1100));
+}
+
+#[test]
+fn a_step_summary_stays_below_the_limit_of_github() {
+    let marks = format!("x = 1  # noqa {}\n", "a".repeat(990)).repeat(200);
+    let names: Vec<String> = (0..6).map(|n| format!("a{n}.yaml")).collect();
+    let files: Vec<(&str, &str)> = names.iter().map(|name| (name.as_str(), marks.as_str())).collect();
+    let repo = Repo::new(&[("a.py", "x = 1\n")]);
+    repo.commit(&files, "change");
+    let out = repo.ci(&repo.base_sha, "pull_request");
+    assert_eq!(code(&out), 1);
+    let summary = std::fs::read_to_string(repo.summary()).expect("the summary is written");
+    assert!((950_000..1 << 20).contains(&summary.len()), "{}", summary.len());
+    let named = summary.lines().filter(|line| line.starts_with("- `suppressions` ` a")).count();
+    assert!(summary.contains(&format!("\nand {} more\n", 1200 - named)), "{named}");
+    assert!(summary.contains("Remove the new items"));
+}
+
+#[test]
+fn a_comparison_does_not_read_the_settings_of_submodules() {
+    let repo = Repo::new(&[("a.py", "x = 1\n"), (".gitmodules", "[submodule \"a\"\n")]);
+    let set = |commit: &str| {
+        repo.git(&["update-index", "--add", "--cacheinfo", &format!("160000,{},lib", commit.repeat(40))]);
+        repo.git(&["commit", "-q", "-m", "a submodule"]);
+        repo.git(&["rev-parse", "HEAD"]).trim().to_owned()
+    };
+    let base = set("1");
+    set("2");
+    let out = repo.ci(&base, "pull_request");
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    repo.commit(&[("a.py", "x = 1  # noqa\n")], "a mark");
+    assert_eq!(code(&repo.ci(&base, "pull_request")), 1);
+    repo.commit(&[("README.md", "x\n")], "allow\n\nSlopgate-Allow: suppressions the name is given");
+    let out = repo.ci(&base, "pull_request");
+    assert!(code(&out) == 0 && stdout(&out).contains("allowed by trailer"), "{}", stdout(&out));
+}
+
+#[test]
+fn an_error_is_one_line_without_a_command() {
+    let error = "git failed:\n::error file=a.py::x\r\n  ::stop-commands::t0ken\n##[error]x\u{85}::add-mask::a";
+    let line = one_line(error);
+    assert!(line.starts_with("git failed: ::error") && line.contains("::stop-commands::t0ken"), "{line}");
+    assert!(!line.contains(char::is_control) && !line.contains("##["), "{line}");
+    // git repeats the name of the folder.
+    let repo = Repo::new(&[("a.py", "x = 1\n")]);
+    let out = repo.run(&["measure", "no\n::error::x\n##[error]y"], &[]);
+    assert_eq!(code(&out), 70);
+    let text = stderr(&out);
+    assert!(text.lines().count() == 1 && text.contains("::error::x") && !text.contains("##["), "{text}");
+}
+
+#[test]
+fn a_file_with_the_name_of_a_revision_changes_nothing() {
+    let repo = Repo::new(&[("a.py", "x = 1\n")]);
+    let start = repo.commit(&[("HEAD", "x\n")], "a file");
+    let out = repo.ci(&repo.base_sha, "pull_request");
+    assert_eq!(code(&out), 0, "{}", stdout(&out));
+    repo.commit(&[("a.py", "x = 1  # noqa\n"), (&start, "x\n")], "a mark");
+    let out = repo.ci(&start, "pull_request");
+    assert_eq!(code(&out), 1);
+    assert!(stdout(&out).contains("- `suppressions` a.py"), "{}", stdout(&out));
+    let out = repo.ci(&start, "push");
+    assert_eq!(code(&out), 1);
+}
+
+#[test]
+fn very_many_files_can_get_other_names() {
+    let texts: Vec<(String, String)> =
+        (0..1200).map(|n| (format!("a/f{n}.py"), format!("a{n} = {n}  # lgtm[{n}]\n"))).collect();
+    let files: Vec<(&str, &str)> = texts.iter().map(|(name, text)| (name.as_str(), text.as_str())).collect();
+    let repo = Repo::new(&files);
+    repo.git(&["mv", "a", "b"]);
+    repo.commit(&[], "change");
+    let out = repo.ci(&repo.base_sha, "pull_request");
+    assert_eq!(code(&out), 0, "{}", stdout(&out));
+    repo.commit(&[("b/f7.py", "a7 = 7  # lgtm[8]\n")], "change");
+    assert_eq!(code(&repo.ci(&repo.base_sha, "pull_request")), 1);
 }

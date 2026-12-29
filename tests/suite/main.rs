@@ -7,7 +7,14 @@
 
 mod audit;
 mod common;
+mod copies;
+mod familiar;
+mod floor;
 mod gate;
+mod hollow;
+mod idle;
 mod manifests;
 mod measure;
 mod pipeline;
+mod speed;
+mod unpinned;

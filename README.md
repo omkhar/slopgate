@@ -9,19 +9,22 @@ Each gated metric is a list of items. Fewer items is better.
 
 | Metric | An item is |
 | --- | --- |
-| `security_suppressions` | A line that turns off a security scanner: `# nosec`, `nosemgrep`, `zizmor: ignore`, `NOSONAR`, `nolint:gosec`, `gitleaks:allow`, `trivy:ignore`, `checkov:skip`, `tfsec:ignore`, or `noqa` with a bandit rule (`S603`). |
-| `suppressions` | A line that turns off another linter, for example `# noqa`, `//nolint`, `shellcheck disable=`, `@ts-ignore`, `#[allow(...)]`. |
+| `security_suppressions` | A line that turns off a security scanner: `# nosec`, `nosemgrep`, `zizmor: ignore`, `NOSONAR`, `nolint:gosec`, `gitleaks:allow`, `trivy:ignore`, `checkov:skip`, `tfsec:ignore`, `lgtm[...]`, `codeql[...]`, `pragma: allowlist secret`, the marks of other scanners, or `noqa` with a bandit rule (`S603`). |
+| `suppressions` | A line that turns off another linter, for example `# noqa`, `//nolint`, `shellcheck disable=`, `@ts-ignore`, `#[allow(...)]`. `yamllint disable-line` does not count. |
 | `lint_config` | A line that is not a comment in a linter's own file (`.shellcheckrc`, `.golangci.yml`, `ruff.toml`, `.eslintrc*`, `zizmor.yml`, `clippy.toml`, `osv-scanner.toml`, an ignore file, ...) or in a linter's section of `pyproject.toml`, `setup.cfg`, `tox.ini` or `Cargo.toml`. |
 | `todo_markers` | A line outside the documentation with `TODO`, `FIXME`, `XXX` or `HACK`. |
-| `dependencies` | A direct dependency, counted for each manifest that declares it: `go.mod` (not `// indirect`), `package.json` (all four dependency maps), `Cargo.toml`, `pyproject.toml` (`dependencies`, optional dependencies, `[dependency-groups]`, `[build-system].requires`), `requirements*.txt`, `requirements*.in`, `constraints*.txt`, `requirements/*.txt`. An action or a container image that a step uses counts one time for the repository. Manifests in test paths and manifests that do not parse count nothing. |
-| `duplicate_lines` | A line in a block of 6 or more lines that occurs in two files, or twice in one file without overlap. A copy with other names and other literals also counts when the block has structure: at least 5 different line shapes and 24 tokens. Tests, comments, imports and lone brackets do not count. |
+| `dependencies` | A direct dependency, counted for each manifest that declares it: `go.mod` (not `// indirect`), `package.json` (all four dependency maps), `Cargo.toml`, `pyproject.toml` (`dependencies`, optional dependencies, `[dependency-groups]`, `[build-system].requires`), `requirements*.txt`, `requirements*.in`, `constraints*.txt`, `requirements/*.txt`. A line of such a requirements file that names a package by its address (`git+https://...`, `name @ https://...`) counts by the address without the revision. An `// indirect` module counts when a Go file of the module imports it. An action or a container image that a step uses counts one time for the repository. A `uses` key that does not name its action in the same line counts by its text, and so does a key that is not written out (`? key`, `*alias:`, or a quoted key with an escape). Manifests in test paths and manifests that do not parse count nothing. Such a `package.json` counts as an unmeasured file. |
+| `unpinned_packages` | A package that a script or a workflow fetches without a fixed version: `pip install x`, `npx --yes x`, `npm install -g x`, `go install x@latest`, `cargo install x`, `uses: x@main`, or a download that a shell runs (`curl ... | sh`, `bash <(curl ...)`, `eval "$(curl ...)"`). `npx x` without `--yes` does not count, and neither does a local `.whl` or `.tar.gz` file. YAML counts only in `.github/`. In a shell script, a text that a variable gets and a here-document that `cat` or `tee` only writes are no commands, and neither is a comment or a quoted text of `echo` at the end of a line. |
+| `duplicate_lines` | A line of a block of six lines in a row that stands in two places, in two files or twice in one file, outside the tests. The six lines are equal word for word, or they have other names and literals and at least 5 forms and 24 words and signs. In tests a block needs 6 lines, 5 different forms and 25 words; there up to two other lines may stand between two of its lines, and names and literals may differ. Comments, imports, lone brackets, `testdata/` and `fixtures/` do not count. |
 | `orphan_definitions` | A function or class that nothing outside the tests uses. For Go, `deadcode` finds them; for Python, `vulture` does. For other languages, and when an analyser cannot run, an orphan is a definition that only its own line names; a decorated definition counts as called, and so do the names that a runtime calls (`main`, `String`, `ServeHTTP`, `fmt`, ...). |
-| `unmeasured_files` | A file that slopgate should read and cannot: for example, it is larger than 1 MiB or has a control character in its name. Such a file could hide anything. |
-| `gate_workflow` | A workflow that names slopgate, or an action in `.github/actions/` that does. This metric is frozen: the pull request fails when the file changes, apart from line ends, the version of an action and the runner. |
+| `hollow_tests` | A Python, Go, JavaScript, TypeScript or Rust test that proves nothing: it is switched off without a condition and without a reason, does nothing (no call and no check), cannot fail (`assert True`, `assertEqual(x, x)`), has the same body as another test, or only looks for words in the text of a source file or a document. |
+| `idle_code` | A line of Python, Go, JavaScript, TypeScript or Rust that does nothing: a branch with the same single line as the code without it, or an error that is dropped without a comment (`except Exception: pass`, `catch {}`). |
+| `unmeasured_files` | A file that slopgate should read and cannot: for example, it is larger than 1 MiB, has a control character in its name, is a `package.json` that does not parse, is a submodule, is a test file with many tests or helpers that have no end, or is a link. A code file that the checkout holds in another encoding (`working-tree-encoding`) counts when its bytes differ from the committed ones, unless those have no letter. A manifest that git rewrites in an archive (`export-subst` with a `$Format:...$` in it) counts too. Such a file could hide anything. An edit of a code file that could not be read before, and still cannot, counts as one more, and so does another target of a link, any edit of `.gitmodules`, and another commit of a submodule in `.github/`. A line of 4 KiB or more counts, and so does a command or a job name that is as long with the lines that it goes on in; an edit of it counts again. When the whole checkout is too much to read, one item says so. |
+| `gate_workflow` | A workflow that names slopgate, or an action in `.github/actions/` that does. A name with an escape counts, and so does a job whose name is an expression that could become `slopgate`; `${{ matrix.x }}` with plain values cannot. For such a job only the name, its matrix and the jobs that these need are compared. The whole file is compared when `jobs` is no plain key at the left edge, or a job has two names. This metric is frozen: the pull request fails when the file changes, apart from line ends (CRLF or LF, and a missing last one), the version of an action and the runner. The executable bit and a byte order mark count as a change. A file of the gate that is no workflow and no `action.yml` is compared byte by byte. |
 
 `logic_lines`, the lines of logic outside the tests, is in the report and is never gated.
 
-Test paths are `tests/`, `testdata/`, `testutil/`, `fixtures/`, `mocks/`, `__tests__/`, `test_*`, `*_test.*`, `*.spec.*`, `conftest.py` and `noxfile.py`. Nothing in `.github/` is a test path.
+Test paths are `tests/`, `testdata/`, `testutil/`, `fixtures/`, `mocks/`, `__tests__/`, `test_*`, `*_test.*`, `*.spec.*`, `conftest.py` and `noxfile.py`. In `.github/`, only a file of a type that slopgate does not read elsewhere is a test.
 The patterns for suppressions ignore case, so `# NOQA` counts.
 Text that is not UTF-8 is still read.
 
@@ -31,7 +34,14 @@ A pull request is compared with its base commit, so a repository stores no budge
 Each merge is the baseline of the next pull request.
 A count goes down when a change removes slop, and it cannot go up again without a decision.
 
-When a count goes up, the job fails, lists the new items and marks each one on its line in the pull request.
+The items are in two lists, and neither pays for the other:
+
+- The floor: what version 2.1.0 counts. Its code finds these items, and its rule compares them: the count of a metric may not go up. So what version 2.1.0 refuses, this version refuses.
+- The rest: `unpinned_packages`, `hollow_tests`, `idle_code`, the copies in tests, and what version 2.1.0 does not read, for example the marks of more linters, links and submodules. Here each new item fails, whatever else goes. An item is new when the base does not have it in the same file, or in the file that the change renamed to it (at least 90 % equal). For the mark of a linter, only the text from the mark on counts, so an edit of the code before it asks nothing. A mark, a hollow test, idle code or an unpinned package that leaves one file pays once for the same text in another. A copy in tests is new only when its new lines alone are enough for a copy: tests may repeat what they repeated before.
+
+The report has one row and one trailer for both lists, and shows an item of both once. It names at most 1,000 items of each metric and stays under 1 MB; the verdict uses all.
+
+When a list gets worse, the job fails, lists the new items and marks each one on its line in the pull request.
 To accept one, add a trailer with the metric and the reason to a commit of the pull request:
 
 ```text
@@ -59,6 +69,7 @@ It waits 20 minutes for the required check. If the check passes later, run the j
 Copy [`consumer/slopgate.yml`](consumer/slopgate.yml) to `.github/workflows/slopgate.yml` and [`consumer/action.yml`](consumer/action.yml) to `.github/actions/slopgate/action.yml`.
 Keep no other file in that folder. Add `/.github/actions/*` to the `directories` of the `github-actions` entry in `dependabot.yml`.
 The `fetch-depth: 0` in the action is necessary. Keep the default merge ref.
+The pull request that adds them needs the trailer `Slopgate-Allow: dependencies, gate_workflow <reason>`.
 Then make `slopgate` a required status check.
 
 The action builds slopgate from source at the pinned commit with the toolchain in `rust-toolchain.toml`.
@@ -81,9 +92,9 @@ A pull request can edit the workflow that gates it. There are two defences:
 
 `cargo test` runs `tests/suite`, which builds throwaway git repositories:
 
-- Each class of slop must fail the gate and must be caught by exactly one metric. The classes are in `gate.rs`: a suppression of each kind, a linter switched off in its config, a to-do marker, a new dependency, a copied block, a copy with other names, a dead definition, a gate switched off and a gate removed.
+- Each class of slop must fail the gate and must be caught by exactly one metric. The classes are in `gate.rs`: a suppression of each kind, a linter switched off in its config, a to-do marker, a new dependency, a package without a version, a copied block, a copy with other names, a dead definition, a test that proves nothing, a branch that changes nothing, a gate switched off and a gate removed.
 - Ablation: with that one metric left out of `compare`, the same change passes. Each metric is needed by a case.
-- Ordinary work must pass: a used function, a version update, documentation, a repetitive test, a deletion, a bump of the gate and a row of plain calls.
+- Ordinary work must pass: a used function, a version update, documentation, a short block that tests repeat, a deletion, a bump of the gate and a row of plain calls.
 - One test for each rule: which files are read, each manifest format, the window size, decorated and runtime-called names, trailers, the missing base, the stale base on a real merge commit, an analyser that fails, and a broken base manifest that must not block the pull request that fixes it.
 - CI also runs the real `deadcode` and `vulture` on a small Go and Python checkout.
 
@@ -92,28 +103,39 @@ CI breaks each changed line of Rust with `cargo mutants --in-diff` and fails whe
 `slopgate replay CLONE [COUNT]` replays the gate over the history of a real repository.
 Run it before you change a metric or a threshold, and compare the result with the table below.
 
-Replay of the last 40 merges of 11 repositories, 379 merges, without the analysers:
+Replay of the last 40 merges of 12 repositories with version 2.2.0, 401 merges, without the analysers:
 
 | Merges | Count | Would fail |
 | --- | --- | --- |
-| By a person | 298 | 61 (20 %) |
-| By Dependabot | 81 | 0 |
+| By a person | 299 | 105 (35 %) |
+| By Dependabot | 102 | 0 |
 
-The failures of a person: 32 for a new dependency (mostly a new action in a workflow), 26 for a copied block, 13 for a security suppression, 6 for another suppression, 4 for an orphan and 3 for linter configuration; some merges fail on more than one metric.
+The failures of a person: 49 for a new dependency (mostly a new action in a workflow), 29 for a copied block, 25 for a change of the gate, 19 for a hollow test, 15 for linter configuration, 13 for a security suppression, 5 for another suppression, 5 for an orphan and 1 for an unpinned package; some merges fail on more than one metric.
 The replay does not read trailers, so it counts a merge that carried one as a failure.
-The number is how often the gate asks for a decision. It is not how often the gate is right: nobody has labelled these merges yet.
-Of the 9 merges that only the copies with other names caught, most were twin functions for two variants (two address families, two protocols, two limits); one was ordinary Go error handling.
+The number is how often the gate asks for a decision, not how often it is right.
+
+For that, two AI judges that did not see each other's answer labelled the stops in 666 past merges.
+Version 2.2.0 stops 169 of them: 129 with slop and 28 without, as both judges say; about the others they differ, or nobody judged them.
+Version 2.1.0 stops 145: 112 with slop and 23 without.
 
 ## Known limitations
 
-- The duplicate metric reads text. It does not parse the language.
+- The duplicate metric reads text. It does not parse the language. It does not see a copy in the code with other lines between its lines. In tests it compares a line with the next 4 places that are alike, so it can miss a copy there in a very large repository.
+- The search for the second list has a budget of work and of memory for the whole checkout. 200 MB of ordinary source fit. Data in lines of nearly 4 KiB cost much more: 40 MB of such JSON end it. When the budget ends, the search stops, and `unmeasured_files` gets the item `the whole checkout: too much to read`. The first list is always complete. Until such a repository is smaller, each change to any tracked file needs a decision.
+- When more than 500 files of a change are renamed and edited, only the renames without an edit are found.
+- A copy in the tests that grows by a few lines in each of several pull requests passes.
+- A table with equal rows, and code that only looks alike, count as copies, as in version 2.1.0. An edit that brings old copied lines together does too.
 - Without an analyser, a name that a framework calls by reflection can count as an orphan, and a name in a string hides one. The comparison with the base hides the names that are there already.
-- The gate does not see slop that adds no item, for example a needless abstraction that is called once. `logic_lines` shows the size of a change and decides nothing.
+- The gate does not see slop that adds no item, for example a needless class. `logic_lines` shows the size of a change and decides nothing.
+- `idle_code` reads text and knows only the exact forms in the table. An error that is dropped in another way, for example `.catch(() => {})` or `rm x || true`, does not count: in the replayed repositories that was nearly always cleanup.
+- `hollow_tests` reads text too. It does not see a check that is weak but can fail, or a test that calls the program and checks nothing: such a test still shows that nothing is raised, and the check can be in a place that is not in the text.
 - The gate reads lines, not full YAML or TOML.
 - Make the check required, and restrict who can edit `.github/` and `.gitattributes`. A reviewer must read each change to them.
-- The gate compares counts. A swap that keeps the count passes: one new `TODO` for one removed `TODO`, or one new dependency for one removed. The trailer is written by the author of the pull request, so a reviewer must read the trailers.
+- The gate compares the counts of the floor. A swap that keeps the count passes: one new `TODO` for one removed `TODO`, or one new dependency for one removed. The trailer is written by the author of the pull request, so a reviewer must read the trailers.
+- The gate counts actions and does not judge their pins. Run `zizmor` with its online audits beside it, and review each pin that moves.
 - A stricter linter configuration also adds lines to `lint_config`, and needs a trailer.
 - `gate_workflow` works only while the gate runs. The audit checks the rest every day.
+- Give no job of a pull request the permission to write checks.
 - An analyser that ran on the base and fails on the pull request fails the gate, so a file that it cannot read does not bring back the matching by name.
 - An analyser loads the code of the pull request. `deadcode` runs with cgo off and `vulture` only parses, so neither runs that code, and the build keeps the checkout off Python's module path. Give the job no secret and a read-only token all the same.
 - Outside `.github/`, code in `vendor/`, `dist/`, `node_modules/`, `third_party/` or `target/`, a `.min.js` or `.min.css` file, a test path or a file type that slopgate does not read is not measured.

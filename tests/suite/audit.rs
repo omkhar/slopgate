@@ -132,6 +132,11 @@ fn the_audit_accepts_each_complete_form_with_a_supported_version() {
     let head = audit.repo.git(&["rev-parse", "HEAD"]);
     let gates =
         [workflow_only(&audit.oldest), workflow_only(&head), with_action(&audit.first_with_action), with_action(&head)];
+    // A gated repository can have other line ends, more blanks before a comment and another known runner.
+    let crlf = |gate: &Gate| edited(gate, "\n", "\r\n");
+    let mut other = crlf(&edited(&gates[0], "ubuntu-24.04", "ubuntu-latest"));
+    other = edited(&other, " # v", "  # v");
+    let gates = [&gates[..], &[other, crlf(&gates[2])]].concat();
     for gate in gates {
         let out = audit.run(&gate, "one two");
         assert_eq!(code(&out), 0, "{:?}: {}", gate.files, stdout(&out));
@@ -229,4 +234,24 @@ fn a_repository_that_cannot_be_read_fails_without_its_name() {
         assert!(stdout(&out).contains("repository 1: intact\n::error::repository 2: "), "{}", stdout(&out));
         assert!(!format!("{}{}", stdout(&out), stderr(&out)).contains(name));
     }
+}
+
+#[test]
+fn the_templates_and_the_floors_keep_what_makes_the_gate_safe() {
+    for name in [WORKFLOW, WORKFLOW_ONLY] {
+        let text = source(name);
+        assert!(text.contains("\non:\n  pull_request:\n\npermissions: {}\n"), "{name}");
+        assert!(text.contains("\n    permissions:\n      contents: read\n    steps:\n"), "{name}");
+    }
+    for name in [ACTION, WORKFLOW_ONLY] {
+        let text = source(name);
+        assert!(text.contains(" fetch-depth: 0\n") && text.contains(" persist-credentials: false\n"), "{name}");
+    }
+    let script = source("tools/audit.sh");
+    let floor = |name: &str| {
+        let line = script.lines().find_map(|line| line.strip_prefix(name)).expect("the audit has the floor");
+        line[1..41].to_owned()
+    };
+    // The first version does not guard the action.
+    assert_ne!(floor("oldest_for_action"), floor("oldest"));
 }
