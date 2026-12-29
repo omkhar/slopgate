@@ -217,3 +217,62 @@ fn an_action_is_one_dependency_however_many_workflows_use_it() {
     ]);
     assert_eq!(keys(&head, "dependencies"), ["action:actions/checkout", "action:sigstore/cosign-installer"]);
 }
+
+#[test]
+fn a_module_that_go_reads_in_another_way_counts() {
+    let go = |text: &str| keys(&measured(&[("go.mod", text)]), "dependencies").join(" ").replace("go.mod: ", "");
+    // Go needs no blank around a bracket or before a comment, and a bracket or `//` in a string is text.
+    assert_eq!(go("require(\n\tfoo v1\n)\nrequire bar v1// x\nrequire(// x\n\tbaz v1\n)\n"), "go:bar go:baz go:foo");
+    assert_eq!(go("exclude(\n\tfoo v1\n)\nrequire\t\"bar\" v1\n"), "go:\"bar\"");
+    for target in ["\"./x ( // y\"", "`./x ( // y`", "\"./x\\\" ( // y\"", "./x(y", "./x/ // ("] {
+        assert_eq!(go(&format!("replace a => {target}\nrequire foo v1\n")), "go:foo", "{target}");
+    }
+}
+
+#[test]
+fn an_indirect_module_that_the_code_imports_counts() {
+    let module =
+        "module x\n\nrequire (\n\tb.io/a v1.0.0 // indirect\n\tb.io/a/sub v1.0.0\n\tc.io/d v1.0.0 // indirect\n)\n";
+    let found = |files: &[(&str, &str)]| keys(&measured(files), "dependencies");
+    let direct = "go.mod: go:b.io/a/sub";
+    let of = |code: &str| found(&[("go.mod", module), ("cmd/a.go", code)]);
+    assert_eq!(of("package a\n\nimport (\n\t\"fmt\"\n\tx \"b.io/a/other\" // x\n)\n"), ["go.mod: go:b.io/a", direct]);
+    assert_eq!(of("package a\n\nimport \"c.io/d\"\n"), [direct, "go.mod: go:c.io/d"]);
+    // The longest module holds the package. A text in the code, and a name that only begins like a module, are no import.
+    assert_eq!(
+        of("package a\n\nimport \"b.io/a/sub/x\"\n\nimport \"b.io/ab\"\n\nvar a = `\n\"c.io/d\"\n`\n"),
+        [direct]
+    );
+    // The nearest go.mod decides.
+    let nested = [("go.mod", module), ("sub/go.mod", "module y\n"), ("sub/a.go", "package a\n\nimport \"c.io/d\"\n")];
+    assert_eq!(found(&nested), [direct]);
+}
+
+#[test]
+fn a_requirement_that_names_an_address_counts() {
+    let found = |line: &str| {
+        keys(&measured(&[("requirements.txt", line)]), "dependencies").join(" ").replace("requirements.txt: ", "")
+    };
+    let git = "pip:git+https://b.io/a/tool";
+    for line in [
+        "git+https://b.io/a/tool@v1\n",
+        "-e git+https://b.io/a/tool#egg=x\n",
+        "--editable=git+https://b.io/a/tool ; x\n",
+    ] {
+        assert_eq!(found(line), git, "{line}");
+    }
+    assert_eq!(found("git+ssh://git@b.io/a/tool.git@feature/x\n"), "pip:git+ssh://git@b.io/a/tool.git");
+    assert_eq!(found("https://b.io/tool-1.0.whl\n"), "pip:https://b.io/tool-1.0.whl");
+    assert_eq!(found("tool[x] @ https://b.io/tool.whl\n"), "pip:https://b.io/tool.whl pip:tool");
+    for line in ["# https://b.io/a\n", "--index-url https://b.io/simple\n", "-r other.txt\n", "./tool.whl\n"] {
+        assert_eq!(found(line), "", "{line}");
+    }
+}
+
+#[test]
+fn only_a_go_mod_is_the_module_of_a_go_file() {
+    let go = "package a\n\nimport \"example.com/b/c\"\n\nfunc F() { c.G() }\n";
+    let module = "module example.com/a\n\nrequire example.com/b v1.0.0 // indirect\n";
+    let found = measured(&[("go.mod", module), ("in/a.go", go), ("z.json", "{}\n"), ("z.toml", "a = 1\n")]);
+    assert_eq!(found.more["dependencies"].len(), 1);
+}

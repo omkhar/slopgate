@@ -1,0 +1,459 @@
+//! What this version finds and version 2.1.0 does not. These items are a list of their own beside the floor, which `lib.rs`
+//! finds as that version does: none of them pays for an item of the floor, and none is paid by one.
+
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
+
+use crate::{
+    GATE_ACTION, GITHUB, Item, Kind, Measured, SECURITY_SUPPRESSION, SKIP, SOURCE, SUPPRESSION, TODO, Tracked,
+    budget::Budget,
+    copies, hash, hollow, idle, is_code, lint_config, manifest,
+    piece::{LIMIT, cost},
+    printable, unpinned, workflow_shape,
+};
+
+/// What ends a line for YAML or for pip, besides the ends that `lines` knows.
+pub(crate) const LINE_ENDS: [char; 9] =
+    ['\r', '\u{b}', '\u{c}', '\u{1c}', '\u{1d}', '\u{1e}', '\u{85}', '\u{2028}', '\u{2029}'];
+pattern!(FIXTURE, r"(^|/)(testdata|fixtures)/");
+pattern!(
+    MORE_SECURITY,
+    r"(?i)\blgtm\s*\[|\bcodeql\s*\[|\bggignore\b|gitguardian:\s*ignore|trufflehog:\s*ignore|pragma:\s*allowlist\s+secret|\bterrascan:skip|kics-scan\s+(?:ignore|disable)|devskim:\s*ignore|\bgosec:\s*disable|bearer:disable|deepcode\s+ignore|semgrep:\s*ignore|hadolint\s+ignore=|\bsnyk:\s*ignore"
+);
+pattern!(
+    MORE_SUPPRESSION,
+    r"(?i)#!?\[cfg_attr\(.*\b(allow|expect)\(|(oxlint|tslint:|stylelint-|markdownlint-|rubocop:|swiftlint:|ktlint-|jshint |cspell:\s*)-?disable|yamllint disable(\s|$)|deno-lint-ignore|\b(skipcq|nopep8)\b|\b(mypy|pyrefly|ty|codespell|c8|v8|jshint)(:|\s)\s*ignore|(dprint|prettier|phpstan)-ignore|pylint:\s*skip-file|isort:\s*skip|(fmt|yapf|ruff):\s*(skip|disable)|\bcoverage:\s*ignore|pragma:\s*no (mutate|branch)|//\s*(revive|exhaustive):\s*(disable|ignore)"
+);
+// TOML reads such an escape in a quoted key as the character.
+pattern!(ESCAPE, r"\\(?:u([0-9A-Fa-f]{4})|U([0-9A-Fa-f]{8})|x([0-9A-Fa-f]{2}))");
+/// The name of the check that a repository requires.
+const GATE_NAME: &str = "slopgate";
+pattern!(CONTINUED, r"\\[\r\x{85}\x{2028}\x{2029}][ \t]*");
+pattern!(NEEDS, r"\bneeds\.([\w-]+)");
+/// The key of a link has this before its blob.
+pub(crate) const LINK: &str = " link 120000 ";
+/// Where the submodules come from. Nothing reads it: git can include any other file from there.
+const MODULES: &str = ".gitmodules";
+pattern!(PLAIN_KEY, r#"^["']?[\w-]+["']?\s*:(?:\s|$)"#);
+pattern!(JOBS, r#"^["']?jobs["']?\s*:"#);
+pattern!(IN_ONE_LINE, r#"^(?:[{?*&!]|["']?[\w-]+["']?\s*:\s*(?:[&!]\S*\s+)*\{\s*[^}\s])"#);
+pattern!(JOB_NAME, r#"^["']?name["']?\s*:(.*)$"#);
+pattern!(MATRIX_NAME, r#"^["']?\$\{\{ *matrix\.[\w.-]+ *\}\}["']?$"#);
+// GitHub looks for the end of an expression outside its strings.
+pattern!(EXPRESSION, r"\$\{\{(?:'[^']*'|[^'}]|\}[^}])*(?:\}\}|$)");
+// The files in which GitHub reads a version and a runner. Any other file of the gate is compared as it is.
+pattern!(GITHUB_READS, r"^\.github/(workflows/[^/]+|actions/(.+/)?action)\.ya?ml$");
+
+pattern!(WORKFLOW, r"^\.github/workflows/[^/]+\.ya?ml$");
+
+/// The text with each character that an escape names.
+pub(crate) fn unescaped(text: &str) -> Cow<'_, str> {
+    ESCAPE.replace_all(text, |found: &regex::Captures| {
+        let digits = found.iter().skip(1).flatten().next().map_or("", |digits| digits.as_str());
+        u32::from_str_radix(digits, 16).ok().and_then(char::from_u32).map(String::from).unwrap_or_default()
+    })
+}
+
+/// One job of a workflow: its name with the line, a hash of the lines of that name and of the matrix, the jobs that these need,
+/// whether they have an alias, and a hash of all its lines.
+#[derive(Default)]
+struct Job {
+    id: String,
+    name: Option<(usize, String)>,
+    made: DefaultHasher,
+    needs: BTreeSet<String>,
+    alias: bool,
+    open_matrix: bool,
+    text: DefaultHasher,
+}
+
+/// The jobs of a workflow, or nothing when a key in it is not written out, so that nobody can say what the jobs are.
+///
+/// When the first key is at the left edge, all keys beside it are, and then the only line there with `jobs` is the key.
+fn jobs(text: &[String]) -> Option<Vec<Job>> {
+    let mut rows = text.iter().flat_map(|line| line.split(LINE_ENDS));
+    let root =
+        rows.find(|row| !matches!(row.trim_ascii_start().as_bytes(), [] | [b'#', ..]) && row.trim_end() != "---");
+    if root.is_some_and(|root| !PLAIN_KEY.is_match(root)) {
+        return None;
+    }
+    let mut jobs: Vec<Job> = Vec::new();
+    // The columns of the jobs and of the keys of one job. A string can go on further left, so nothing resets the first.
+    let (mut inside, mut first, mut keys, mut strategy, mut named) = (false, None, usize::MAX, false, false);
+    let lines = text.iter().enumerate();
+    for (number, line) in lines.flat_map(|(number, line)| line.split(LINE_ENDS).map(move |line| (number, line))) {
+        let key = unescaped(line.trim_start_matches(' '));
+        let column = line.len() - line.trim_start_matches(' ').len();
+        if key.is_empty() || key.starts_with('#') {
+            continue;
+        }
+        if column == 0 {
+            // Such a line can hold a whole job, or a key that is not written out.
+            let here = JOBS.is_match(&key);
+            if key.starts_with(['{', '?', '*', '&', '!']) || (here && IN_ONE_LINE.is_match(&key)) {
+                return None;
+            }
+            if here && inside {
+                return None;
+            }
+            inside |= here;
+        } else if inside && column <= *first.get_or_insert(column) {
+            if IN_ONE_LINE.is_match(&key) {
+                return None;
+            }
+            (keys, strategy, named) = (usize::MAX, false, false);
+            let id = key.split(':').next().unwrap_or_default().trim_matches(['"', '\'', ' ']).to_owned();
+            jobs.push(Job { id, ..Job::default() });
+        } else if inside && column <= keys && !key.starts_with('-') {
+            if key.starts_with(['?', '*', '&', '!']) {
+                return None;
+            }
+            keys = column;
+            strategy = key.trim_start_matches(['"', '\'']).starts_with("strategy");
+            let name = JOB_NAME.captures(&key).map(|found| (number, found[1].trim().to_owned()));
+            named = name.is_some();
+            if named && std::mem::replace(&mut jobs.last_mut()?.name, name).is_some() {
+                return None;
+            }
+        }
+        if let Some(job) = jobs.last_mut() {
+            line.hash(&mut job.text);
+            job.open_matrix |= strategy && key.contains(['$', '*']);
+            if strategy || named {
+                key.hash(&mut job.made);
+                job.needs.extend(NEEDS.captures_iter(&key).map(|job| job[1].to_owned()));
+                job.alias |= key.contains('*');
+            }
+        }
+    }
+    // An empty file is no workflow.
+    (inside || root.is_none()).then_some(jobs)
+}
+
+/// The job names that are known only when the workflow runs, and could be that of the gate then: for each the line and what
+/// the name is made of. When nobody can say where that ends, it is the whole text.
+fn open_job_names(text: &[String]) -> Option<Vec<(usize, String)>> {
+    let jobs = jobs(text)?;
+    let open_matrix = jobs.iter().any(|job| job.open_matrix);
+    let of: HashMap<&str, u64> = jobs.iter().map(|job| (job.id.as_str(), job.text.finish())).collect();
+    let whole = std::cell::OnceCell::new();
+    let mut found = Vec::new();
+    for job in &jobs {
+        let Some((number, name)) = &job.name else { continue };
+        if !could_be_gate(name) || !(open_matrix || !MATRIX_NAME.is_match(name)) {
+            continue;
+        }
+        let needed: BTreeSet<u64> = job.needs.iter().filter_map(|job| of.get(job.as_str()).copied()).collect();
+        // An alias, or a text that goes on in a way that `jobs` does not follow.
+        let elsewhere = name.is_empty()
+            || name.starts_with(['#', '*', '&', '!', '|', '>'])
+            || job.alias
+            || name.matches("${{").count() != name.matches("}}").count()
+            || name.matches('"').count() % 2 == 1
+            || name.matches('\'').count() % 2 == 1;
+        let made = if elsewhere { *whole.get_or_init(|| hash(text)) } else { hash((job.made.finish(), needed)) };
+        found.push((number + 1, format!("the name of a job is open: {name} {made:016x}")));
+    }
+    Some(found)
+}
+
+/// Whether a job name with an expression, or one that is not in its line, can become the name of the gate.
+fn could_be_gate(name: &str) -> bool {
+    if name.is_empty() || name.starts_with(['#', '*', '&', '!', '|', '>']) {
+        return true;
+    }
+    let parts: Vec<&str> = EXPRESSION.split(name.trim_start_matches(['"', '\''])).collect();
+    let [first, middle @ .., last] = &parts[..] else { return false };
+    let last = last.split(" #").next().unwrap_or_default().trim_end_matches([' ', '"', '\'']);
+    let rest = GATE_NAME.strip_prefix(*first).and_then(|rest| rest.strip_suffix(last));
+    rest.is_some_and(|rest| middle.iter().try_fold(rest, |rest, part| Some(rest.split_once(*part)?.1)).is_some())
+}
+
+/// The lines, joined where one ends in a backslash. One that gets too long is empty here and goes to `long`.
+fn joined(lines: &[String], long: &mut Vec<(usize, u64)>) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    let (mut open, mut starts) = (false, Vec::new());
+    for (number, line) in lines.iter().enumerate() {
+        let line = CONTINUED.replace_all(line, "");
+        let part = line.strip_suffix('\\').unwrap_or(&line);
+        match found.last_mut().filter(|_| open) {
+            Some(last) => last.push_str(part.trim_start_matches([' ', '\t'])),
+            None => {
+                found.push(part.to_owned());
+                starts.push(number);
+            }
+        }
+        open = part.len() < line.len();
+    }
+    for (number, line) in starts.into_iter().zip(&mut found).filter(|(_, line)| line.len() >= LIMIT) {
+        long.push((number, hash(&*line)));
+        line.clear();
+    }
+    found
+}
+
+/// The items of a file that belongs to the gate, or has a job that could take the name of its check.
+fn gate(file: &Tracked, lines: &[String], executable: bool, long: &mut Vec<(usize, u64)>) -> Vec<Item> {
+    let place = file.name.starts_with(".github/workflows/") || file.name.starts_with(".github/actions/");
+    let own = file.name.starts_with(GATE_ACTION);
+    if !own && !place {
+        return Vec::new();
+    }
+    let joined = joined(lines, long);
+    // In a script the backslash joins nothing for YAML, so both readings count.
+    let workflow = WORKFLOW.is_match(&file.name);
+    let open = if workflow { open_job_names(&joined).zip(open_job_names(lines)) } else { Some(Default::default()) };
+    if !own
+        && !joined.iter().any(|line| unescaped(line).contains(GATE_NAME))
+        && let Some((one, two)) = open
+    {
+        let found: BTreeSet<(usize, String)> = one.into_iter().chain(two).collect();
+        let item = |(line, key): (usize, String)| {
+            let shown = key.rsplit_once(' ').map_or(&key[..], |(shown, _)| shown);
+            let shown = Item::at(&file.name, line, shown).key;
+            Item { shown: Some(shown), ..Item::at(&file.name, line, &key) }
+        };
+        return found.into_iter().map(item).collect();
+    }
+    // The key holds the shape itself, so two files share it only when they have the same shape.
+    let text = GITHUB_READS.is_match(&file.name) && !file.lines.iter().any(|line| line.contains('\u{fffd}'));
+    let shape = if text { workflow_shape(&file.lines) } else { format!("bytes {:016x}", file.raw) };
+    let shown = Item::at(&file.name, 0, &format!("workflow {:016x}", hash(&shape))).key;
+    let mut found = vec![Item { shown: Some(shown), ..Item::at(&file.name, 0, &format!("workflow {shape:?}")) }];
+    found.extend(file.marked.then(|| Item::at(&file.name, 0, "starts with a byte order mark")));
+    found.extend(executable.then(|| Item::at(&file.name, 0, "is executable")));
+    found
+}
+
+/// The dependencies that `file` declares in a way that version 2.1.0 does not read.
+fn dependencies(file: &Tracked, odd: Option<&[String]>) -> Vec<String> {
+    let found = std::iter::once(&file.lines[..]).chain(odd).flat_map(|lines| manifest::more(&file.name, lines));
+    let known = odd.map(|lines| manifest::dependencies(&file.name, lines));
+    found.chain(known.into_iter().flatten()).collect()
+}
+
+/// Whether copies in this file count. Samples that tests read look alike on purpose.
+fn is_searched(file: &Tracked) -> bool {
+    file.kind == Kind::Test && SOURCE.contains(&file.suffix.as_str()) && !FIXTURE.is_match(&file.name)
+}
+
+/// The additions so far, and what the search for them may still take.
+struct Found {
+    items: BTreeMap<&'static str, Vec<Item>>,
+    budget: Budget,
+}
+
+impl Found {
+    fn add(&mut self, metric: &'static str, item: Item) -> Option<()> {
+        let shown = item.shown.as_ref().map_or(0, String::len);
+        self.budget.keep(160 + item.key.len() + shown + item.file.len())?;
+        self.items.entry(metric).or_default().push(item);
+        Some(())
+    }
+
+    /// A file that nobody can read. Another blob of it is another item, because nobody has seen what an edit adds.
+    fn hide(&mut self, name: &str, why: &str, blobs: &BTreeMap<&str, &str>) -> Option<()> {
+        let blob = blobs.get(name).copied().unwrap_or_default();
+        let elsewhere = !blob.starts_with("100") || name == MODULES;
+        let key = if is_code(name) && !elsewhere {
+            format!("{why} {blob}")
+        } else {
+            format!("{} {why} {}", printable(name), if elsewhere { blob } else { "" })
+        };
+        self.add("unmeasured_files", Item { key, ..Item { shown: Some(Item::unread(name).key), ..Item::unread(name) } })
+    }
+
+    /// A line that no pattern reads. Another text in it is another item.
+    fn too_long(&mut self, name: &str, number: usize, text: u64) -> Option<()> {
+        let item = Item::at(name, number + 1, "a line too long to read");
+        let key = format!("{} {text:016x}", item.key);
+        self.add("unmeasured_files", Item { shown: Some(item.key), key, ..item })
+    }
+
+    /// What one file has: marks, settings, dependencies, the gate, packages and code that does nothing.
+    fn in_file<'a>(&mut self, file: &'a Tracked, blob: &str, deps: &mut BTreeMap<String, &'a str>) -> Option<()> {
+        let late = file.kind == Kind::Late;
+        let split = |ends: &[char]| -> Vec<String> {
+            file.lines.iter().flat_map(|line| line.split(ends)).map(str::to_owned).collect()
+        };
+        let odd = file.lines.iter().any(|line| line.contains(LINE_ENDS)).then(|| split(&LINE_ENDS));
+        self.budget.work(1500 * odd.as_ref().map_or(0, Vec::len))?;
+        let lines = if odd.is_some() { Cow::Owned(split(&['\r'])) } else { Cow::Borrowed(&file.lines[..]) };
+        if !late && file.kind != Kind::Test {
+            for dep in dependencies(file, odd.as_deref()) {
+                let key = if dep.starts_with("action:") { dep } else { format!("{}: {dep}", file.name) };
+                self.budget.keep(100 + key.len())?;
+                deps.entry(printable(&key)).or_insert(&file.name);
+            }
+        }
+        let known = if late { Vec::new() } else { lint_config(&file.name, &lines, false) };
+        let known: BTreeSet<usize> = known.into_iter().collect();
+        for number in lint_config(&file.name, &lines, true).into_iter().filter(|number| !known.contains(number)) {
+            self.add("lint_config", Item::at(&file.name, number + 1, lines[number].trim()))?;
+        }
+        let mut long = Vec::new();
+        for item in gate(file, &lines, blob.starts_with("100755"), &mut long) {
+            self.add("gate_workflow", item)?;
+        }
+        for (number, line) in file.lines.iter().enumerate() {
+            // The key has only the mark and what it says, so an edit of the code beside it changes nothing.
+            let item = |mark: Option<regex::Match>| {
+                let said = mark.map_or(&line[..], |found| &line[found.start()..]);
+                let said = said.split("*/").next().unwrap_or(said).split("-->").next().unwrap_or(said).trim();
+                let shown = Item::at(&file.name, number + 1, line.trim());
+                Item { shown: Some(shown.key), ..Item::at(&file.name, number + 1, said) }
+            };
+            let (security, other) = (SECURITY_SUPPRESSION.is_match(line), SUPPRESSION.is_match(line));
+            if if security { late } else { MORE_SECURITY.is_match(line) } {
+                let mark = if security { SECURITY_SUPPRESSION.find(line) } else { MORE_SECURITY.find(line) };
+                self.add("security_suppressions", item(mark))?;
+            } else if !security && if other { late } else { MORE_SUPPRESSION.is_match(line) } {
+                self.add(
+                    "suppressions",
+                    item(if other { SUPPRESSION.find(line) } else { MORE_SUPPRESSION.find(line) }),
+                )?;
+            }
+            if late && TODO.is_match(line) {
+                self.add("todo_markers", item(TODO.find(line)))?;
+            }
+        }
+        for (line, package) in unpinned::find(file, &mut long) {
+            self.add("unpinned_packages", Item::at(&file.name, line, &package))?;
+        }
+        // The gate and the shell can join the same lines.
+        long.sort_unstable();
+        long.dedup_by_key(|(number, _)| *number);
+        long.into_iter().try_for_each(|(number, text)| self.too_long(&file.name, number, text))?;
+        let program = is_code(&file.name) && !matches!(file.suffix.as_str(), ".sh" | ".bash");
+        if program && matches!(file.kind, Kind::Code | Kind::Test) && !FIXTURE.is_match(&file.name) {
+            for item in idle::find(file) {
+                self.add("idle_code", item)?;
+            }
+        }
+        Some(())
+    }
+
+    /// Everything, the cheap parts first. Nothing when the budget ends before.
+    fn fill(
+        &mut self,
+        files: &mut [Tracked],
+        unread: &[(String, &'static str)],
+        blobs: &BTreeMap<&str, &str>,
+        measured: &mut Measured,
+    ) -> Option<()> {
+        let code = measured.of("unmeasured_files").iter().filter(|item| is_code(&item.file));
+        let code: Vec<&str> = code.map(|item| item.file.as_str()).collect();
+        code.into_iter().try_for_each(|name| self.hide(name, "unread", blobs))?;
+        unread.iter().try_for_each(|(name, why)| self.hide(name, why, blobs))?;
+        // The files of a submodule are in another repository. In `blobs` it has its commit only in `.github/`.
+        let modules = blobs.iter().filter(|(_, blob)| blob.starts_with("160000")).map(|(name, _)| *name);
+        let mut modules = modules.filter(|name| name.starts_with(GITHUB) || !SKIP.is_match(name));
+        modules.try_for_each(|name| self.hide(name, "submodule", blobs))?;
+        if blobs.contains_key(MODULES) {
+            self.hide(MODULES, "addresses", blobs)?;
+        }
+        self.once(files, measured)?;
+
+        // From here on each line is short.
+        for file in &mut *files {
+            self.budget.work(
+                5000 + 20 * file.name.len() + file.lines.iter().map(|line| cost(line.len().min(LIMIT))).sum::<usize>(),
+            )?;
+            if !matches!(file.kind, Kind::Test | Kind::Late) && !manifest::is_readable(&file.name, &file.lines) {
+                self.hide(&file.name, "manifest", blobs)?;
+            }
+            for (number, line) in file.lines.iter_mut().enumerate().filter(|(_, line)| line.len() >= LIMIT) {
+                self.too_long(&file.name, number, hash(&*line))?;
+                *line = String::new();
+            }
+        }
+        let files = &*files;
+        let mut deps: BTreeMap<String, &str> = BTreeMap::new();
+        for file in files {
+            self.in_file(file, blobs.get(file.name.as_str()).copied().unwrap_or_default(), &mut deps)?;
+        }
+        deps.extend(manifest::go_hidden(files, &self.budget)?);
+        let known: HashSet<&str> = measured.of("dependencies").iter().map(|item| item.key.as_str()).collect();
+        for (key, file) in deps.into_iter().filter(|(key, _)| !known.contains(key.as_str())) {
+            self.add("dependencies", Item { key, shown: None, file: file.to_owned(), line: 0 })?;
+        }
+
+        let Self { items, budget } = self;
+        let hollow = items.entry("hollow_tests").or_default();
+        for name in hollow::find(files, budget, hollow)? {
+            self.hide(&name, "endless", blobs)?;
+        }
+        self.copied(files, measured)
+    }
+
+    /// The marks of one text of each file, for a repository in which some file has two.
+    fn once(&self, files: &[Tracked], measured: &mut Measured) -> Option<()> {
+        let committed: HashMap<&str, &Tracked> =
+            files.iter().filter(|file| file.kind == Kind::Committed).map(|file| (file.name.as_str(), file)).collect();
+        if committed.is_empty() {
+            return Some(());
+        }
+        for metric in ["security_suppressions", "suppressions", "lint_config", "todo_markers"] {
+            let mut seen = HashSet::new();
+            let doubled = |item: &&Item| {
+                let line = committed.get(item.file.as_str()).and_then(|file| file.lines.get(item.line - 1));
+                line.is_some_and(|line| Item::at(&item.file, item.line, line.trim()).key == item.key)
+            };
+            let all = measured.of(metric);
+            self.budget.keep(all.iter().map(|item| 160 + item.key.len() + item.file.len()).sum())?;
+            let once = all.iter().filter(|item| !(doubled(item) && seen.insert((&item.file, item.line))));
+            let once = once.cloned().collect();
+            measured.plain.insert(metric, once);
+        }
+        Some(())
+    }
+
+    /// The copies in the tests.
+    fn copied(&mut self, files: &[Tracked], measured: &mut Measured) -> Option<()> {
+        let mut logic: Vec<copies::File> = Vec::new();
+        for file in files.iter().filter(|file| is_searched(file)) {
+            self.budget.work(1000 + 100 * file.size())?;
+            let read = copies::File::of(file);
+            self.budget.keep(read.size())?;
+            logic.push(read);
+        }
+        for text in logic.iter().flat_map(copies::File::texts) {
+            let uses = measured.texts.entry(text).or_default();
+            *uses += 1;
+            if *uses == 1 {
+                self.budget.keep(40)?;
+            }
+        }
+        measured.copies = copies::find(&logic, &self.budget)?;
+        for (file, line) in copies::places(measured.copies.iter()) {
+            let source = logic[file].source;
+            self.add("duplicate_lines", Item::at(&source.name, line, source.lines[line - 1].trim()))?;
+        }
+        measured.copied_files = logic.iter().map(|file| file.source.name.clone()).collect();
+        Some(())
+    }
+}
+
+/// Add to `measured` what stands beside the floor. `unread` are the files that the floor does not count, each with the reason,
+/// and `blobs` has the mode and the blob of each file, or only the mode of a submodule.
+pub(crate) fn find(
+    files: &mut [Tracked],
+    unread: &[(String, &'static str)],
+    blobs: &BTreeMap<&str, &str>,
+    budget: Budget,
+    measured: &mut Measured,
+) {
+    let mut found = Found { items: BTreeMap::new(), budget };
+    if found.fill(files, unread, blobs, measured).is_none() || found.budget.is_spent() {
+        // What was found so far stays. Nobody has seen the rest, so any other entry in the index is another item.
+        (measured.copies, measured.copied_files) = (Vec::new(), Vec::new());
+        let all = hash(blobs);
+        let item = Item::at("the whole checkout", 0, "too much to read");
+        let key = format!("{} {all:016x}", item.key);
+        let item = Item { shown: Some(item.key), key, ..item };
+        found.items.entry("unmeasured_files").or_default().push(item);
+    }
+    found.items.values_mut().for_each(|found| found.sort());
+    measured.more = found.items;
+}

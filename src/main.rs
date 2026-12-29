@@ -50,7 +50,7 @@ fn main() -> ExitCode {
         }
         Ok(code) => ExitCode::from(code),
         Err(error) => {
-            eprintln!("slopgate: {error}");
+            eprintln!("slopgate: {}", gate::one_line(&error.to_string()));
             ExitCode::from(70)
         }
     }

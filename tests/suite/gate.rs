@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use slopgate::{GATED, gate::compare};
 
-use crate::common::{Files, GATE_ACTION, GATE_WORKFLOW, Repo, failing};
+use crate::common::{Files, GATE_ACTION, GATE_WORKFLOW, Repo, code, failing, stdout};
 
 pub const APP: &str = "def run(value):\n    total = 0\n    total = step_0(total, value)\n    total = step_1(total, value)\n    total = step_2(total, value)\n    total = step_3(total, value)\n    total = step_4(total, value)\n    total = step_5(total, value)\n    total = step_6(total, value)\n    return total\n\nrun(1)\n";
 const WORKFLOW: &str = "jobs:\n  slopgate:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: omkhar/slopgate@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # v1.0.0\n";
@@ -45,6 +45,29 @@ fn slop() -> Vec<(&'static str, Change, &'static str)> {
         ),
         ("todo", vec![("app.py", after("app.py", "# TODO: handle errors\n"))], "todo_markers"),
         ("dependency", vec![("requirements.txt", after("requirements.txt", "left-pad==1.0\n"))], "dependencies"),
+        (
+            "package without a version",
+            vec![("tools.sh", "#!/bin/sh\npip install left-pad\n".to_owned())],
+            "unpinned_packages",
+        ),
+        (
+            "test that checks nothing",
+            vec![("tests/test_app.py", after("tests/test_app.py", "\ndef test_more():\n    # run(1)\n    pass\n"))],
+            "hollow_tests",
+        ),
+        (
+            "test of the text of the source",
+            vec![(
+                "tests/test_text.py",
+                "TEXT = open('app.py').read()\n\ndef test_text():\n    assert 'total = 0' in TEXT\n".to_owned(),
+            )],
+            "hollow_tests",
+        ),
+        (
+            "branch that changes nothing",
+            vec![("sign.py", "def main(value):\n    if value > 1:\n        return 1\n    return 1\n".to_owned())],
+            "idle_code",
+        ),
         ("copy and paste", vec![("other.py", copy)], "duplicate_lines"),
         ("copy with other names", vec![("cost.py", renamed)], "duplicate_lines"),
         ("dead code", vec![("app.py", after("app.py", "\ndef never_called():\n    return 1\n"))], "orphan_definitions"),
@@ -76,6 +99,15 @@ fn clean() -> Vec<(&'static str, Change)> {
         ("version bump", vec![("requirements.txt", "requests==3.0\n".to_owned())]),
         ("docs", vec![("README.md", "# demo\n\nTODO list of the week\n".to_owned())]),
         ("repetitive test", vec![("tests/test_more.py", APP.to_owned())]),
+        (
+            "test of a result",
+            vec![("tests/test_app.py", after("tests/test_app.py", "\ndef test_more():\n    assert run(1) == 1\n"))],
+        ),
+        (
+            "branch that changes something",
+            vec![("sign.py", "def main(value):\n    if value > 1:\n        return 1\n    return 0\n".to_owned())],
+        ),
+        ("package with a version", vec![("tools.sh", "#!/bin/sh\npip install left-pad==1.0\n".to_owned())]),
         ("deletion", vec![("app.py", "def run(value):\n    return value\n\nrun(1)\n".to_owned())]),
         (
             "gate version bump",
@@ -171,9 +203,21 @@ fn each_extra_copy_of_an_item_is_new() {
 }
 
 #[test]
+fn a_swap_that_keeps_the_count_passes() {
+    let swap = |text: &str| {
+        let repo = Repo::new(&[("app.py", "# TODO: one\n")]);
+        let before = repo.measure();
+        repo.commit(&[("app.py", text)], "swap");
+        failing(&before, &repo.measure())
+    };
+    assert_eq!(swap("# TODO: two\n"), [""; 0]);
+    assert_eq!(swap("# TODO: two\n# TODO: three\n"), ["todo_markers"]);
+}
+
+#[test]
 fn size_is_reported_and_never_gated() {
     let wrappers: String =
-        (1..400).map(|n| format!("def helper_{n}(value):\n    return helper_{}(value)\n\n", n - 1)).collect();
+        (1..400).map(|n| format!("def helper_{n}(value):\n    return helper_{}(value + 1)\n\n", n - 1)).collect();
     let bloat = format!("def helper_0(value):\n    return value\n\n{wrappers}helper_399(1)\n");
     let (before, head) = changed(&[("bloat.py", bloat)]);
     let verdict = compare(&before, &head, &BTreeSet::new(), &GATED);
@@ -195,4 +239,74 @@ fn a_cosmetic_suppression_does_not_pay_for_a_security_one() {
     let before = repo.measure();
     repo.commit(&[("a.py", "import subprocess\nsubprocess.run(x, shell=True)  # nosec\n")], "swap");
     assert_eq!(failing(&before, &repo.measure()), ["security_suppressions"]);
+}
+
+#[test]
+fn a_file_of_the_gate_that_github_does_not_read_as_a_workflow_is_compared_as_it_is() {
+    let folder = ".github/actions/slopgate";
+    let pin = |byte: &str, end: &str| format!("uses: a/b@{} # 1{end}", byte.repeat(40)).into_bytes();
+    for (name, before, after) in [
+        ("tests/run.pl", b"print 1\n".to_vec(), b"print 1\r\n".to_vec()),
+        ("tests/tool.bin", b"\xff\xfe\n".to_vec(), b"\x80\x81\n".to_vec()),
+        ("tests/tool.bin", pin("a", "\n"), pin("b", "\n")),
+        ("run.sh", pin("a", "\n"), pin("b", "\n")),
+        ("action.yml", pin("a", "\n\u{ff}\u{fffd}"), pin("b", "\n\u{ff}\u{fffd}")),
+    ] {
+        let repo = Repo::new(&[(GATE_ACTION, ACTION)]);
+        let write = |bytes: &[u8]| {
+            std::fs::write(repo.write(&format!("{folder}/{name}"), ""), bytes).expect("the file is written");
+            repo.commit(&[], "change");
+            repo.measure()
+        };
+        assert_eq!(failing(&write(&before), &write(&after)), ["gate_workflow"], "{name}");
+    }
+    let base = Repo::new(&[(GATE_ACTION, ACTION)]);
+    let before = base.measure();
+    base.commit(&[(GATE_ACTION, &ACTION.replace("aaaa", "bbbb").replace('\n', "\r\n"))], "bump");
+    assert_eq!(failing(&before, &base.measure()), [""; 0]);
+}
+
+#[test]
+fn what_an_earlier_version_did_not_count_pays_only_for_its_own_kind() {
+    let main = "\n\ndef main():\n    log(1)\n";
+    let stops = |old: &str, new: &str| {
+        let side = |text: &str| crate::common::measured(&[("a.py", &format!("{text}{main}"))]);
+        failing(&side(old), &side(new))
+    };
+    assert_eq!(stops("a = 1  # lgtm[x]", "a = 1  # nosec"), ["security_suppressions"]);
+    assert_eq!(stops("a = 1  # fmt: skip", "a = 1  # noqa"), ["suppressions"]);
+    assert_eq!(stops("a = 1  # lgtm[x]", "a = 1  # noqa lgtm[x]"), ["suppressions"], "the same mark");
+    assert_eq!(stops("a = 1  # lgtm[x]", "b = 2  # lgtm[x]"), [""; 0], "an edit beside a mark");
+    assert_eq!(stops("a = 1  # lgtm[x]", "a = 1  # lgtm[y]"), ["security_suppressions"], "another mark");
+    assert_eq!(stops("a = 1  # lgtm[x]", "a = 1  # lgtm[x]\nb = 2  # lgtm[x]"), ["security_suppressions"], "two marks");
+    assert_eq!(stops("a = 1  # fmt: skip", "a = 1  # fmt: skip\nb = 2"), [""; 0]);
+    assert_eq!(stops("a = 1  # noqa", "a = 1  # fmt: skip"), ["suppressions"]);
+}
+
+#[test]
+fn neither_list_pays_for_the_other() {
+    let stops = |before: Files, after: Files| {
+        let repo = Repo::new(before);
+        let base = repo.measure();
+        repo.commit(after, "change");
+        failing(&base, &repo.measure())
+    };
+    let (known, other) = ("x = 1  # nosec\n", "x = 1  # lgtm[x]\n");
+    let base: Files = &[("a.py", known), ("b.py", other)];
+    assert_eq!(stops(base, &[("a.py", "x = 1  # lgtm[y]\n"), ("b.py", "x = 1\n")]), ["security_suppressions"]);
+    assert_eq!(stops(base, &[("a.py", "x = 1\n"), ("b.py", known)]), [""; 0], "a swap in the first list");
+    assert_eq!(stops(&[("b.py", other)], &[("b.py", known)]), ["security_suppressions"]);
+    // A mark that moves pays once, for the same text.
+    assert_eq!(stops(base, &[("a.py", other), ("b.py", "x = 1\n")]), [""; 0], "a move");
+    assert_eq!(stops(base, &[("a.py", "x = 1\n"), ("c.py", other)]), ["security_suppressions"], "a copy");
+    assert_eq!(stops(base, &[("b.py", "x = 1\n"), ("c.py", other), ("d.py", other)]), ["security_suppressions"]);
+    // One trailer allows both, and an item of both is shown once.
+    let repo = Repo::new(&[("a.py", "x = 1\n")]);
+    let marks = "x = 1  # nosec\ny = 2  # nosec lgtm[x]\nz = 3  # lgtm[x]\n";
+    repo.commit(&[("a.py", marks)], "change\n\nSlopgate-Allow: security_suppressions the input is fixed");
+    let out = repo.ci(&repo.base_sha, "pull_request");
+    let text = stdout(&out);
+    assert_eq!(code(&out), 0, "{text}");
+    assert!(text.contains("| security_suppressions | 0 | 3 | +3 | allowed by trailer |"), "{text}");
+    assert_eq!(text.matches("- `security_suppressions` ").count(), 3, "{text}");
 }

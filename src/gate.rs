@@ -1,23 +1,38 @@
 //! Compare two measurements, and gate a pull request in GitHub Actions.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-use crate::{GATED, Item, Measured, Result, Tools, git, measure};
+use crate::{
+    GATED, Item, Measured, Result, Tools,
+    copies::{self, Copy, Row},
+    git, measure, printable,
+};
 
 /// A change to this metric fails in either direction: the gate may not be edited without a reason.
 const FROZEN: &str = "gate_workflow";
+const COPIES: &str = "duplicate_lines";
 const MAX_ANNOTATIONS: usize = 10;
+/// How many items of one metric a report names, and how many characters of each. The verdict uses all.
+const MAX_ITEMS: usize = 1000;
+const MAX_TEXT: usize = 1000;
+/// The additions that can move to another file with the code around them.
+const MOVES: [&str; 6] =
+    ["security_suppressions", "suppressions", "todo_markers", "hollow_tests", "idle_code", "unpinned_packages"];
+/// GitHub drops a step summary above 1 MiB. The rest is for the lines around the list.
+const MAX_PAGE: usize = 1_000_000;
 
 /// What `compare` decided.
 pub struct Verdict {
     /// The table and the new items, as markdown.
     pub report: String,
+    /// The same for the step summary, which GitHub shows as a page: the text of the pull request is code in it.
+    pub summary: String,
     /// Whether the change may merge.
     pub ok: bool,
-    /// The new items of each metric that got worse.
+    /// The new items of each metric that got worse, as many as a report names.
     pub new: Vec<(&'static str, Item)>,
 }
 
@@ -37,12 +52,80 @@ fn minus<'a>(ours: &'a [Item], theirs: &[Item]) -> Vec<&'a Item> {
     ours.iter().filter(unmatched).collect()
 }
 
+/// The lines of the copies that the change made. Tests may repeat what they repeated before, and a line that the change
+/// only moves is not new.
+fn new_copies(head: &Measured, base: &Measured) -> HashSet<(usize, usize)> {
+    let count = |side: &Measured, text: &u64| side.texts.get(text).copied().unwrap_or_default();
+    let is_new = |text: &u64| count(base, text) < count(head, text).min(2);
+    let made = |copy: &&Copy| {
+        let rows: Vec<&Row> = copy.iter().filter(|row| row.texts.iter().any(is_new)).collect();
+        copies::is_copy(&rows)
+    };
+    copies::places(head.copies.iter().filter(made))
+}
+
+/// What `head` has beside the floor and `base` has not, and for the gate what is gone. This decides alone: what the floor
+/// gains or loses changes nothing here.
+fn additions<'a>(base: &'a Measured, head: &'a Measured, metric: &str) -> (Vec<&'a Item>, Vec<&'a Item>) {
+    let of = |side: &'a Measured| side.more.get(metric).map_or(&[][..], Vec::as_slice);
+    if metric == COPIES {
+        let new: HashSet<(&str, usize)> =
+            new_copies(head, base).into_iter().map(|(file, line)| (head.copied_files[file].as_str(), line)).collect();
+        return (of(head).iter().filter(|item| new.contains(&(item.file.as_str(), item.line))).collect(), Vec::new());
+    }
+    let text = |item: &Item| item.key.strip_prefix(&printable(&item.file)).unwrap_or(&item.key).to_owned();
+    let mut left: HashMap<String, usize> = HashMap::new();
+    for item in minus(of(base), of(head)).into_iter().filter(|_| MOVES.contains(&metric)) {
+        *left.entry(text(item)).or_default() += 1;
+    }
+    let plain = |side: &'a Measured| side.plain.get(metric).map_or(side.of(metric), Vec::as_slice);
+    let mut new = minus(of(head), of(base));
+    // What left one file pays once for the same text in another.
+    new.retain(|item| match left.get_mut(&text(item)) {
+        Some(count) if *count > 0 => {
+            *count -= 1;
+            false
+        }
+        _ => true,
+    });
+    if plain(head).len() > plain(base).len() {
+        new.extend(minus(plain(head), plain(base)));
+    }
+    // An item with a line is a job name, and one that goes hides nothing.
+    let gone = || minus(of(base), of(head)).into_iter().filter(|item| item.line == 0).collect();
+    (new, if metric == FROZEN { gone() } else { Vec::new() })
+}
+
+/// The start of a very long text.
+fn cut(text: &str) -> String {
+    text.char_indices().nth(MAX_TEXT).map_or_else(|| text.to_owned(), |(end, _)| format!("{}...", &text[..end]))
+}
+
+/// A text of the pull request as code, in which Markdown and GitHub read no mark, name, address or formula.
+fn quoted(text: &str) -> String {
+    let longest = text.split(|c| c != '`').map(str::len).max().unwrap_or_default();
+    let fence = "`".repeat(longest + 1);
+    format!("{fence} {text} {fence}")
+}
+
+/// The files that the change only gave another name, or nearly so: the old name of each and the new one.
+/// When git cannot say, there are none, and each addition in a new file is new.
+#[must_use]
+pub fn renames(root: &Path, base: &str, head: &str) -> HashMap<String, String> {
+    // Without the option about submodules git follows what `.gitmodules` says about them.
+    let options = ["-r", "-z", "-M90%", "-l500", "--ignore-submodules=none", "--diff-filter=R", "--name-status"];
+    let out = git(root, &[&["diff-tree"], &options[..], &[base, head, "--"]].concat()).unwrap_or_default();
+    let fields: Vec<&str> = out.split('\0').collect();
+    fields.as_chunks::<3>().0.iter().map(|[_, old, new]| ((*old).to_owned(), (*new).to_owned())).collect()
+}
+
 /// Decide whether `head` may replace `base`. A metric in `allowed` may get worse.
 #[must_use]
 pub fn compare(base: &Measured, head: &Measured, allowed: &BTreeSet<String>, gated: &[&'static str]) -> Verdict {
     let mut report = "| metric | base | head | change | verdict |\n| --- | --- | --- | --- | --- |\n".to_owned();
-    let mut listed = String::new();
-    let mut verdict = Verdict { report: String::new(), ok: true, new: Vec::new() };
+    // The last field is how many items the line stands for.
+    let mut listed: Vec<(&str, &str, String, usize)> = Vec::new();
+    let mut verdict = Verdict { report: String::new(), summary: String::new(), ok: true, new: Vec::new() };
     let row = |metric: &str, before: usize, after: usize, word: &str| {
         format!("| {metric} | {before} | {after} | {:+} | {word} |\n", after.cast_signed() - before.cast_signed())
     };
@@ -50,34 +133,54 @@ pub fn compare(base: &Measured, head: &Measured, allowed: &BTreeSet<String>, gat
         let (before, after) = (base.of(metric), head.of(metric));
         let added = minus(after, before);
         let removed = if metric == FROZEN { minus(before, after) } else { Vec::new() };
-        let worse = after.len() > before.len() || (metric == FROZEN && !(added.is_empty() && removed.is_empty()));
+        let floor = after.len() > before.len() || (metric == FROZEN && !(added.is_empty() && removed.is_empty()));
+        let (mut added, mut removed) = if floor { (added, removed) } else { (Vec::new(), Vec::new()) };
+        // An item of both lists is shown once.
+        let beside = additions(base, head, metric);
+        for (ours, theirs) in [(&mut added, beside.0), (&mut removed, beside.1)] {
+            let shown: BTreeSet<(&str, usize)> = ours.iter().map(|item| (item.text(), item.line)).collect();
+            ours.extend(theirs.into_iter().filter(|item| !shown.contains(&(item.text(), item.line))));
+        }
+        let worse = floor || !(added.is_empty() && removed.is_empty());
+        let (before, after) = (base.all(metric).len(), head.all(metric).len());
         let word = match (worse, allowed.contains(metric)) {
             (true, true) => "allowed by trailer",
             (true, false) => "FAIL",
-            (false, _) if after.len() < before.len() => "improved",
+            (false, _) if after < before => "improved",
             (false, _) => "ok",
         };
-        report += &row(metric, before.len(), after.len(), word);
-        if worse {
-            verdict.ok &= allowed.contains(metric);
-            for item in &added {
-                _ = writeln!(listed, "- `{metric}` {}", item.key);
-            }
-            for item in &removed {
-                _ = writeln!(listed, "- `{metric}` removed {}", item.key);
-            }
-            verdict.new.extend(added.into_iter().map(|item| (metric, item.clone())));
+        report += &row(metric, before, after, word);
+        verdict.ok &= !worse || allowed.contains(metric);
+        let new = added.iter().map(|item| ("", item.text()));
+        let all = new.chain(removed.iter().map(|item| ("removed ", item.text())));
+        listed.extend(all.take(MAX_ITEMS).map(|(word, text)| (metric, word, cut(text), 1)));
+        let rest = (added.len() + removed.len()).saturating_sub(MAX_ITEMS);
+        if rest > 0 {
+            listed.push((metric, "", format!("and {rest} more"), rest));
         }
+        verdict.new.extend(added.into_iter().take(MAX_ITEMS).map(|item| (metric, item.clone())));
     }
     report += &row("logic_lines", base.logic_lines, head.logic_lines, "report only");
-    if !listed.is_empty() {
-        report += "\nNew items:\n";
-        report += &listed;
-    }
-    if !verdict.ok {
-        report += "\nRemove the new items, or add a `Slopgate-Allow: <metric> <reason>` trailer to a commit.\n";
-    }
-    verdict.report = report;
+    let page = |text: fn(&str) -> String| {
+        let mut page = report.clone();
+        if !listed.is_empty() {
+            page += "\nNew items:\n";
+        }
+        for (at, (metric, word, item, _)) in listed.iter().enumerate() {
+            let line = format!("- `{metric}` {word}{}\n", text(item));
+            if page.len() + line.len() > MAX_PAGE {
+                let rest: usize = listed[at..].iter().map(|(.., count)| count).sum();
+                _ = writeln!(page, "\nand {rest} more");
+                break;
+            }
+            page += &line;
+        }
+        if !verdict.ok {
+            page += "\nRemove the new items, or add a `Slopgate-Allow: <metric> <reason>` trailer to a commit.\n";
+        }
+        page
+    };
+    (verdict.report, verdict.summary) = (page(str::to_owned), page(quoted));
     verdict
 }
 
@@ -85,7 +188,7 @@ pub fn compare(base: &Measured, head: &Measured, allowed: &BTreeSet<String>, gat
 fn allowed_by_trailers(root: &Path, span: &str) -> Result<(BTreeSet<String>, bool)> {
     let mut allowed = BTreeSet::new();
     let mut without_reason = false;
-    for line in git(root, &["log", "--format=%(trailers:key=Slopgate-Allow,valueonly)", span])?.lines() {
+    for line in git(root, &["log", "--format=%(trailers:key=Slopgate-Allow,valueonly)", span, "--"])?.lines() {
         // The metrics come first, with a comma between them, then the reason.
         let (mut metrics, mut listing, mut reason) = (Vec::new(), true, false);
         for word in line.to_lowercase().split_whitespace() {
@@ -151,9 +254,20 @@ fn measure_both(root: &Path, base: &Path, mut tools: Tools) -> Result<(Measured,
     Err(format!("the analysers {left_out:?} still fail after they were left out").into())
 }
 
+/// An error in one line, in which the runner finds no command. git repeats names and texts of the pull request in it.
+#[must_use]
+pub fn one_line(error: &str) -> String {
+    harmless(&printable(error))
+}
+
+/// The runner reads a command of the old form anywhere in a line.
+fn harmless(text: &str) -> String {
+    text.replace("##[", "# #[")
+}
+
 /// A workflow command may not carry these characters as they are.
 fn escaped(text: &str, property: bool) -> String {
-    let text = text.replace('%', "%25").replace('\r', "%0D").replace('\n', "%0A");
+    let text = harmless(text).replace('%', "%25").replace('\r', "%0D").replace('\n', "%0A");
     if property { text.replace(':', "%3A").replace(',', "%2C") } else { text }
 }
 
@@ -174,7 +288,7 @@ pub fn ci(root: &Path) -> Result<u8> {
         compare(&head, &head, &BTreeSet::new(), &GATED)
     } else {
         // On the merge commit of a pull request the payload base can be stale; the first parent is the real base.
-        let parents = git(root, &["rev-list", "--parents", "-n1", "HEAD"])?;
+        let parents = git(root, &["rev-list", "--parents", "-n1", "HEAD", "--"])?;
         let mut span = format!("{base_sha}..HEAD");
         if let [_, first, second] = parents.split_whitespace().collect::<Vec<_>>().as_slice() {
             span = format!("{first}..{second}");
@@ -185,7 +299,8 @@ pub fn ci(root: &Path) -> Result<u8> {
             return Ok(2);
         }
         let worktree = Worktree::add(root, &base_sha)?;
-        let (base, head, left_out) = measure_both(root, &worktree.path, Tools::from_env())?;
+        let (mut base, head, left_out) = measure_both(root, &worktree.path, Tools::from_env())?;
+        base.follow(&renames(root, &base_sha, "HEAD"));
         for tool in left_out {
             notes.push(format!("Note: `{tool}` could not run, so its language was matched by name."));
         }
@@ -195,18 +310,19 @@ pub fn ci(root: &Path) -> Result<u8> {
         }
         compare(&base, &head, &allowed, &GATED)
     };
-    let report = [verdict.report.as_str(), &notes.join("\n")].join("\n");
-    println!("{report}");
+    let notes = notes.join("\n");
+    println!("{}", harmless(&[verdict.report.as_str(), &notes].join("\n")));
     if env("GITHUB_ACTIONS") == "true" {
         for (metric, item) in verdict.new.iter().filter(|(_, item)| item.line > 0).take(MAX_ANNOTATIONS) {
-            let (file, text) = (escaped(&item.file, true), escaped(&format!("new {metric}: {}", item.key), false));
+            let (file, text) =
+                (escaped(&item.file, true), escaped(&format!("new {metric}: {}", cut(item.text())), false));
             println!("::warning file={file},line={},title=slopgate::{text}", item.line);
         }
     }
     let summary = env("GITHUB_STEP_SUMMARY");
     if !summary.is_empty() {
         let mut out = std::fs::OpenOptions::new().append(true).create(true).open(summary)?;
-        write!(out, "## slopgate\n\n{report}")?;
+        write!(out, "## slopgate\n\n{}\n{notes}", verdict.summary)?;
     }
     Ok(u8::from(!verdict.ok))
 }
@@ -221,12 +337,16 @@ pub fn replay(clone: &Path, count: usize) -> Result<u8> {
     let mut before: Option<Measured> = None;
     for line in log.lines().rev() {
         let [sha, author, subject] = line.splitn(3, '\t').collect::<Vec<_>>()[..] else { continue };
-        git(&worktree.path, &["checkout", "--quiet", "--detach", sha])?;
+        git(&worktree.path, &["checkout", "--quiet", "--detach", sha, "--"])?;
         let after = measure(&worktree.path, &Tools::default())?;
-        if let Some(before) = &before {
-            let change = |metric: &&str| after.of(metric).len().cast_signed() - before.of(metric).len().cast_signed();
+        if let Some(before) = &mut before {
+            before.follow(&renames(clone, &format!("{sha}^"), sha));
+            let change = |metric: &&str| after.all(metric).len().cast_signed() - before.all(metric).len().cast_signed();
             let moved = |worse: bool| -> serde_json::Map<String, serde_json::Value> {
-                let metrics = GATED.iter().filter(|metric| if worse { change(metric) > 0 } else { change(metric) < 0 });
+                let metrics = GATED.iter().filter(|metric| {
+                    let stops = || !compare(before, &after, &BTreeSet::new(), &[**metric]).ok;
+                    if worse { stops() } else { change(metric) < 0 && !stops() }
+                });
                 metrics.map(|metric| ((*metric).to_owned(), change(metric).into())).collect()
             };
             let logic = after.logic_lines.cast_signed() - before.logic_lines.cast_signed();
