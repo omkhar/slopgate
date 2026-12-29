@@ -356,6 +356,9 @@ fn a_name_in_a_pattern_is_no_call() {
         "/a[b\\]/]Go(a)/",
         "/a/, /Go(a)/",
         "/a/g , /b/i , /Go(a)/",
+        "/a][/]Go(a)/",
+        // The flag belongs to the pattern, so it is no name of a call.
+        "/a/g(b)",
     ] {
         assert_eq!(count(pattern), 1, "{pattern}");
     }

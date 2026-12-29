@@ -77,3 +77,16 @@ fn the_item_has_the_line_that_does_nothing() {
     let found = measured(&[("a.py", "\ndef a():\n    b()\n\n    if c:\n        return 1\n    return 1\n")]);
     assert_eq!(found.all("idle_code").iter().map(|item| item.line).collect::<Vec<_>>(), [5]);
 }
+
+#[test]
+fn a_mark_opens_a_text_only_where_it_is_code() {
+    let count = |open: &str, close: &str| {
+        let text = format!("a({open}\nif (b) {{\n  c(1);\n}} else {{\n  c(1);\n}}\n{close});\n");
+        one("a.js", &text).len()
+    };
+    assert_eq!(count("`", "`"), 0, "the text of another program");
+    assert_eq!(count("1", "1"), 1);
+    assert_eq!(count("1 // a ` mark", "1 // a ` mark"), 1, "in a comment");
+    assert_eq!(count("\"a ` mark\"", "\"a ` mark\""), 1, "in a text of one line");
+    assert_eq!(count("\"", "\""), 1, "such a text ends with its line");
+}
