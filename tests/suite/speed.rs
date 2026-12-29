@@ -128,8 +128,9 @@ fn lines_of_the_longest_piece() {
 
 #[test]
 fn a_piece_ends_before_the_line_that_does_not_fit() {
-    // The long line has 4,095 bytes with its end, and the line after it has one more.
-    let filler = "a".repeat(4095 - "\tx(\"\")\n".len());
-    let text = format!("package a\n\nfunc TestA(t *testing.T) {{\n\tx(\"{filler}\")\n}}\n");
+    // The long line has 4,095 bytes with its end, and each empty line after it has one more.
+    let filler = "a".repeat(4095 - "\tx()\n".len());
+    let helper = format!("func helper() {{\n\tx({filler})\n\n\n\n}}\n");
+    let text = format!("package a\n\n{helper}\nfunc TestA(t *testing.T) {{\n\thelper()\n}}\n");
     assert_eq!(keys(&measured(&[("a_test.go", &text)]), "unmeasured_files").len(), 0);
 }
