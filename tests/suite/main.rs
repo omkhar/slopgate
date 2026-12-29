@@ -6,6 +6,7 @@
 //! test pins is a rule to delete.
 
 mod audit;
+mod budget;
 mod common;
 mod copies;
 mod familiar;

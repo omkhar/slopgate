@@ -85,4 +85,6 @@ jobs:
           SHARD: ${{ matrix.shard }}/12
         run: |
           git diff "${BASE}...HEAD" >"${RUNNER_TEMP}/change.diff"
+          # A broken loop can fill the memory or never end. Then the test must fail, and not the runner.
+          ulimit -v 6000000 -t 150
           cargo mutants --no-shuffle --jobs 2 --timeout 300 --shard "${SHARD}" --in-diff "${RUNNER_TEMP}/change.diff"

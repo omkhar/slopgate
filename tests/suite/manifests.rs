@@ -268,3 +268,11 @@ fn a_requirement_that_names_an_address_counts() {
         assert_eq!(found(line), "", "{line}");
     }
 }
+
+#[test]
+fn only_a_go_mod_is_the_module_of_a_go_file() {
+    let go = "package a\n\nimport \"example.com/b/c\"\n\nfunc F() { c.G() }\n";
+    let module = "module example.com/a\n\nrequire example.com/b v1.0.0 // indirect\n";
+    let found = measured(&[("go.mod", module), ("in/a.go", go), ("z.json", "{}\n"), ("z.toml", "a = 1\n")]);
+    assert_eq!(found.more["dependencies"].len(), 1);
+}

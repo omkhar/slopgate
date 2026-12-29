@@ -306,3 +306,66 @@ fn the_first_install_of_the_gate_is_asked_about() {
     assert_eq!(stops(&[("a.py", "x = 1\n")], &[(GATE_WORKFLOW, gate), (GATE_ACTION, action)]), both);
     assert_eq!(stops(&[("a.py", "x = 1\n")], &[(GATE_WORKFLOW, whole)]), both);
 }
+
+#[test]
+fn an_open_job_name_holds_the_jobs_that_it_needs() {
+    let name = ".github/workflows/a.yml";
+    let of = |said: &str| {
+        format!(
+            "on: push\njobs:\n  plan:\n    steps:\n      - run: {said}\n  test:\n    needs: plan\n    \
+             name: slop${{{{ needs.plan.outputs.x }}}}\n    steps:\n      - run: test\n"
+        )
+    };
+    let repo = Repo::new(&[(name, &of("echo one"))]);
+    let base = repo.measure();
+    let shown: Vec<&str> = base.more["gate_workflow"].iter().map(slopgate::Item::text).collect();
+    assert_eq!(shown, [".github/workflows/a.yml: the name of a job is open: slop${{ needs.plan.outputs.x }}"]);
+    repo.commit(&[(name, &of("echo two"))], "change");
+    assert_eq!(failing(&base, &repo.measure()), ["gate_workflow"]);
+}
+
+#[test]
+fn a_matrix_that_only_the_run_knows_opens_a_job_name() {
+    let of = |values: &str| {
+        let text = format!(
+            "on: push\njobs:\n  test:\n    strategy:\n      matrix:\n        os: {values}\n      max-parallel: 2\n    \
+             name: ${{{{ matrix.os }}}}\n    steps:\n      - run: test\n"
+        );
+        keys(&measured(&[(".github/workflows/a.yml", &text)]), "gate_workflow").len()
+    };
+    assert_eq!(of("[a, b]"), 0);
+    assert_eq!(of("${{ fromJSON(vars.OS) }}"), 1);
+}
+
+#[test]
+fn a_job_name_that_nobody_can_follow_holds_the_whole_workflow() {
+    let workflow = ".github/workflows/a.yml";
+    let of = |name: &str, key: &str, other: &str| {
+        format!(
+            "on: push\njobs:\n  test:\n    {key}\n    name: {name}\n    steps:\n      - run: test\n  \
+             other:\n    steps:\n      - run: {other}\n"
+        )
+    };
+    let stops = |name: &str, key: &str| {
+        let repo = Repo::new(&[(workflow, &of(name, key, "one"))]);
+        let base = repo.measure();
+        assert_eq!(base.more["gate_workflow"].len(), 1, "{name}");
+        assert_eq!(base.more["gate_workflow"][0].line, 5);
+        repo.commit(&[(workflow, &of(name, key, "two"))], "an edit of another job");
+        !failing(&base, &repo.measure()).is_empty()
+    };
+    assert!(!stops("slop${{ inputs.x }}", "needs: []"));
+    assert!(!stops("\"slop${{ inputs.x }}\"", "needs: []"));
+    assert!(!stops("'slop${{ inputs.x }}'", "needs: []"));
+    assert!(stops("slop${{ inputs.x }}", "strategy: *list"), "an alias");
+    assert!(stops("slop${{ inputs.x", "needs: []"), "an expression that goes on");
+    assert!(stops("\"slop${{ inputs.x }}", "needs: []"), "a quote that goes on");
+    assert!(stops("'slop${{ inputs.x }}", "needs: []"), "another quote that goes on");
+    assert!(stops("*name", "needs: []"));
+}
+
+#[test]
+fn a_workflow_outside_its_folder_is_none() {
+    let text = "on: push\njobs:\n  test:\n    name: slop${{ inputs.x }}\n    steps:\n      - run: slopgate\n";
+    assert_eq!(keys(&measured(&[("docs/a.yml", text)]), "gate_workflow").len(), 0);
+}

@@ -183,3 +183,21 @@ fn a_text_in_a_script_is_no_command() {
     assert_eq!(unpinned(&[(".github/workflows/a.yml", "      - run: pip install a\n")]).len(), 1);
     assert_eq!(unpinned(&[("a.yml", "help: use pip install a\n")]).len(), 0);
 }
+
+#[test]
+fn a_command_that_a_program_holds_in_a_variable_counts() {
+    // Only a shell gives such a text to a variable without running it.
+    assert_eq!(unpinned(&[("a.py", "command='npx prettier@latest'\n")]).len(), 1);
+}
+
+#[test]
+fn a_text_in_a_workflow_keeps_the_column_of_its_command() {
+    let step = "      - run: |\n          cat <<E\n          pip install a\n          E\n";
+    let name = ".github/workflows/a.yml";
+    let text = format!("on: push\njobs:\n  test:\n    steps:\n{step}");
+    assert_eq!(unpinned(&[(name, &text)]).len(), 0);
+    // Without its end it is no text.
+    let open = text.trim_end().trim_end_matches('E');
+    let found = measured(&[(name, open)]);
+    assert_eq!(found.more["unpinned_packages"].iter().map(|item| item.line).collect::<Vec<_>>(), [7]);
+}
