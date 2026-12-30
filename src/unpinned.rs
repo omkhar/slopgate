@@ -360,6 +360,8 @@ pub(crate) fn find(file: &Tracked, long: &mut Vec<(usize, u64)>) -> Vec<(usize, 
     let posix = matches!(file.suffix.as_str(), ".sh" | ".bash");
     let (mut found, mut in_texts) = (Vec::new(), Vec::new());
     let (mut start, mut joined) = (0, String::new());
+    // The same text, where a backslash in a comment joins nothing.
+    let mut apart = String::new();
     let mut texts = Texts { unsure: !shell || file.suffix == ".json", ..Texts::default() };
     // A download that ends in a pipe, and its line.
     let mut open: Option<(usize, String)> = None;
@@ -376,6 +378,7 @@ pub(crate) fn find(file: &Tracked, long: &mut Vec<(usize, u64)>) -> Vec<(usize, 
         is_notes = yaml && block.is_notes(line) && (is_notes || joined.is_empty());
         if joined.is_empty() {
             start = number;
+            apart.clear();
             if texts.holds(number, line) {
                 continue;
             }
@@ -386,9 +389,12 @@ pub(crate) fn find(file: &Tracked, long: &mut Vec<(usize, u64)>) -> Vec<(usize, 
         // A shell command goes on after a backslash.
         if let Some(part) = line.strip_suffix('\\').filter(|_| shell) {
             joined += part;
+            apart += part;
+            apart += if part.contains(" #") { "\n" } else { "" };
             continue;
         }
         joined += line;
+        apart += line;
         if joined.len() >= LIMIT {
             if end.is_empty() {
                 long.push((start, hash(&joined)));
@@ -414,8 +420,15 @@ pub(crate) fn find(file: &Tracked, long: &mut Vec<(usize, u64)>) -> Vec<(usize, 
         if shell && !idle && !is_notes && (number == file.lines.len() || !read.is_empty()) {
             let read = if yaml { in_yaml(read) } else { read.into() };
             texts_here.extend_from_slice(&known);
-            for line in EXPRESSION.replace_all(&read, "$$0").split('\n') {
-                found.extend(words::read(&mut files, start + 1, line, &texts_here));
+            let apart = Some(apart.as_str()).filter(|text| text.contains('\n'));
+            for text in [Some(&*read), apart].into_iter().flatten() {
+                let count = found.len();
+                for line in EXPRESSION.replace_all(text, "$$0").split('\n') {
+                    found.extend(words::read(&mut files, start + 1, line, &texts_here));
+                }
+                if found.len() > count {
+                    break;
+                }
             }
         }
         found.extend(known.into_iter().map(|package| (start + 1, package + end)));
