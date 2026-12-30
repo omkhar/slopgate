@@ -282,8 +282,7 @@ fn sources(base: &str, text: &str) -> Option<BTreeSet<String>> {
         let settings =
             table_sources("cargo setting", settings.chain(usual)).into_iter().map(|source| marked(source, "\n"));
         let found = table_sources("cargo", crates(&data)).into_iter().map(|source| marked(source, ""));
-        let end = if base == "Cargo.toml" { LATER } else { "\n" };
-        let patches = patches.map(|source| marked(source, end));
+        let patches = patches.map(|source| marked(source, LATER));
         return Some(found.chain(patches).chain(settings).collect());
     }
     let tool = |name: &str, key: &str| data.get("tool").and_then(|tool| tool.get(name)?.get(key));

@@ -277,3 +277,11 @@ fn a_name_like_a_command_of_powershell_pays_for_no_package() {
     let base = measured(&[("a.sh", "true iex.io/irm@main\ntrue iex.io/irm@main\n")]);
     assert_eq!(failing(&base, &measured(&[("a.sh", "go run iex.io/irm@main\n")])), ["unpinned_packages"]);
 }
+
+#[test]
+fn an_expression_is_no_text_in_a_file_that_github_does_not_read() {
+    let line = "${{ 'pip' }} install foo";
+    assert_eq!(script(line), [""; 0]);
+    assert_eq!(items("Dockerfile", &format!("FROM a:1\nRUN {line}\n")), [""; 0]);
+    assert_eq!(items(".github/workflows/a.yml", &format!("      - run: {line}\n")), ["foo in a text"]);
+}

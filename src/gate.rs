@@ -92,17 +92,16 @@ fn new_copies(head: &Measured, base: &Measured) -> HashSet<(usize, usize)> {
 fn gate_versions<'a>(side: &'a Measured, folder: &str) -> HashMap<&'a str, (Vec<u64>, Vec<u64>)> {
     let digits = |part: &str| part.split(|c: char| !c.is_ascii_digit()).next().and_then(|part| part.parse().ok());
     let read = |version: &String| version.split('.').map(|part| digits(part).unwrap_or_default()).collect::<Vec<u64>>();
-    let mut found: HashMap<&str, (Vec<u64>, Vec<u64>)> = HashMap::new();
+    let mut found: HashMap<&str, Vec<Vec<u64>>> = HashMap::new();
     for pin in side.pins.iter().filter(|pin| pin.action == GATE) {
         let version = pin.versions.iter().filter(|_| !is_false(pin, folder)).map(read).max().unwrap_or_default();
-        let (oldest, newest) = found.entry(&pin.file).or_insert_with(|| (version.clone(), version.clone()));
-        if version < *oldest {
-            *oldest = version;
-        } else if version > *newest {
-            *newest = version;
-        }
+        found.entry(&pin.file).or_default().push(version);
     }
-    found
+    let ends = |mut all: Vec<Vec<u64>>| {
+        all.sort_unstable();
+        (all.first().cloned().unwrap_or_default(), all.pop().unwrap_or_default())
+    };
+    found.into_iter().map(|(file, all)| (file, ends(all))).collect()
 }
 
 /// Whether this is the pin of the version that runs and its comment names another one: then it says nothing. The runner holds

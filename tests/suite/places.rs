@@ -313,3 +313,31 @@ fn a_place_that_only_this_version_reads_pays_for_no_older_one() {
     let twice = measured(&[("requirements.txt", "-r requirements-n.txt\n"), ("requirements-n.txt", list)]);
     assert_eq!(keys(&twice, "dependencies"), ["requirements-n.txt: pip:git+https://b.io/x"]);
 }
+
+#[test]
+fn only_an_item_that_version_2_5_0_has_too_goes_without_the_mark_of_a_newer_one() {
+    let git = "{ git = \"https://b.io/x\" }";
+    let flow = |line: &str| format!("jobs:\n  a:\n    steps:\n      - {line}\n");
+    for (name, text, is_new) in [
+        ("Cargo.toml", format!("[dependencies]\na = {git}\n"), false),
+        ("Cargo.toml", format!("[patch.x]\na = {git}\n"), false),
+        ("Cargo.toml", "[dependencies]\na = { directory = \"b\" }\n".to_owned(), true),
+        ("Cargo.toml", format!("[source]\na = {git}\n"), true),
+        (".cargo/config.toml", format!("[dependencies]\na = {git}\n"), true),
+        (".cargo/config", format!("[patch.x]\na = {git}\n"), true),
+        ("go.work", "replace b.io/a => ../a\n".to_owned(), true),
+        ("pyproject.toml", format!("[tool.uv.sources]\na = {git}\n"), false),
+        ("pyproject.toml", format!("project = 1\n[tool.uv.sources]\na = {git}\n"), true),
+        (".github/workflows/a.yml", flow("uses: !!str b/x@main"), false),
+        (".github/workflows/a.yml", flow("{a: 1, uses: c/d@v1, b: 2, uses: e}"), false),
+        (".github/workflows/a.yml", flow("{\"uses\":b}"), true),
+        (".github/workflows/a.yml", flow("uses: !!str b/x@main # ,uses:a/b@v1"), true),
+    ] {
+        let found = measured(&[(name, &text)]);
+        let items = &found.more["dependencies"];
+        assert!(!items.is_empty(), "{text}");
+        for item in items {
+            assert_eq!(item.key.ends_with('\n') && !item.key.ends_with("\n\n"), is_new, "{text}{:?}", item.key);
+        }
+    }
+}
