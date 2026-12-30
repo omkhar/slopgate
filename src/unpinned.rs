@@ -12,14 +12,23 @@ pattern!(PIPED, r"\b(?:curl|wget)\s[^|;&]*\|\s*(?:sudo\s+(?:-\w+\s+)*)?(?:/bin/|
 // The two halves of it, for a line end between them and for other programs. An interpreter runs what it reads when its
 // command ends there, or names a dash as the program.
 pattern!(DOWNLOAD, r"(?-u:\b)(?:curl|wget)\s(?:[^|;&]|>&|&>)*\|&?(?:\s*tee\s[^|;&]*\|)*");
+// The same with a text in quotes that has such a sign, or with a program between them that unpacks what it reads.
+pattern!(
+    MORE_DOWNLOAD,
+    r#"(?-u:\b)(?:curl|wget)\s(?:[^|;&"']|>&|&>|\\[|;&]|"[^"]*"|'[^']*')*\|&?(?:\s*(?:tee|cat|sed|tr|base64|gunzip|gzip|zcat|unxz|xz|bunzip2|bzip2|zstd)(?-u:\b)[^|;&]*\|)*"#
+);
 pattern!(
     RUNS_INPUT,
-    r#"^\s*((?:sudo\s+(?:-u\s+\w+\s+|-\w+\s+)*)?(?:(?:[\w./]*/)?env\s+)?(?:timeout\s+(?:(?:-\S+|[\d.]+\w*)\s+)+)?(?:\w+=[^\s|;&"']*\s+)*(?:[\w./]*/)?(?:(?:ba|z|da|k)?sh(?-u:\b)|(?:python[\d.]*|perl|node|ruby|php)(?:\s+-[BEISbdisuvw]+)*(?:\s+["']?(?:-|/dev/stdin)(?:(["'])|\s|$)|\s*(?:$|[;&|)>#"'`]|\d>))))"#
+    r#"^\s*((?:[({]\s*)?(?:sudo\s+(?:-u\s+\w+\s+|-\S+\s+)*|(?:[\w./]*/)?env\s+|(?:timeout|nice|nohup|exec|command)\s+(?:(?:-\S+|[\d.]+\w*)\s+)*|\w+=[^\s|;&"']*\s+)*["']?(?:[\w./]*/)?(?:(?:ba|z|da|k)?sh(?-u:\b)|(?:python[\d.]*|perl|node|ruby|php)(?:\s+-[BEISbdisuvw]+)*(?:\s+["']?(?:-|/dev/stdin)(?:(["'])|\s|$)|\s*(?:$|[;&|)>#"'`]|\d>))))"#
 );
 // The same, where the shell takes the download as its script.
 pattern!(
     TAKEN,
     r#"(?:\b(?:(?:ba|z|da)?sh|source)|(?:^|[\s;&|])\.)\s+(?:-\w+\s+)*<\(\s*(?:curl|wget)\s[^)]*\)|\b(?:(?:ba|z|da)?sh\s+(?:-\w+\s+)*?-\w*c|eval)\s+["']?(?:\$\(|`)\s*(?:curl|wget)\s[^)`]*[)`]"#
+);
+pattern!(
+    MORE_TAKEN,
+    r#"\b(?:ksh|python[\d.]*|perl|node|ruby|php)\s+(?:-\w+\s+)*(?:<\(\s*(?:curl|wget)\s[^)]*\)|-\w*[cer]\s+["']?(?:\$\(|`)\s*(?:curl|wget)\s[^)`]*[)`])"#
 );
 pattern!(
     INSTALL,
@@ -116,10 +125,16 @@ fn reader(text: &str) -> Option<&str> {
     Some(hit.get(1)?.as_str().trim_end_matches(ends))
 }
 
+/// The downloads that end in a pipe, those that `DOWNLOAD` finds last. Each has the rest of the line.
+fn downloads(line: &str) -> impl Iterator<Item = (&str, &str)> {
+    let more = MORE_DOWNLOAD.find_iter(line);
+    let more = more.filter(|hit| DOWNLOAD.find(hit.as_str()).is_none_or(|known| known.len() < hit.len()));
+    more.chain(DOWNLOAD.find_iter(line)).map(|hit| (hit.as_str(), &line[hit.end()..]))
+}
+
 /// The downloads that a program gets which `PIPED` does not know. So the text of one never is the text of another item.
 fn piped(line: &str) -> impl Iterator<Item = String> {
-    let texts =
-        DOWNLOAD.find_iter(line).filter_map(|hit| Some(format!("{} {}", hit.as_str(), reader(&line[hit.end()..])?)));
+    let texts = downloads(line).filter_map(|(download, rest)| Some(format!("{download} {}", reader(rest)?)));
     texts.filter(|text| PIPED.find(text).is_none_or(|known| known.start() > 0))
 }
 
@@ -134,7 +149,7 @@ fn on_line(line: &str, shell: bool) -> Vec<String> {
         return found;
     }
     found.extend(BRANCH.captures_iter(line).map(|hit| hit[1].to_owned()));
-    found.extend(TAKEN.find_iter(line).map(|hit| hit.as_str().to_owned()));
+    found.extend(TAKEN.find_iter(line).chain(MORE_TAKEN.find_iter(line)).map(|hit| hit.as_str().to_owned()));
     found.extend(PIPED.find_iter(line).map(|hit| hit.as_str().to_owned()));
     found.extend(piped(line));
     for hit in INSTALL.captures_iter(line) {
@@ -230,8 +245,8 @@ pub(crate) fn find(file: &Tracked, long: &mut Vec<(usize, u64)>) -> Vec<(usize, 
             if let (Some((line, download)), Some(reader)) = (open.take(), reader(read)) {
                 found.push((line, format!("{download} [next line] {reader}")));
             }
-            let last = DOWNLOAD.find_iter(read).last().filter(|hit| read[hit.end()..].trim().is_empty());
-            open = last.filter(|_| !SAID.is_match(read)).map(|hit| (start + 1, hit.as_str().to_owned()));
+            let last = downloads(read).filter(|(_, rest)| rest.trim().is_empty()).last();
+            open = last.filter(|_| !SAID.is_match(read)).map(|(download, _)| (start + 1, download.to_owned()));
         }
         joined.clear();
     }

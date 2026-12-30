@@ -129,6 +129,10 @@ fn a_shell_that_reads_a_download_counts() {
         "eval \"$(curl -s https://b.io/x)\"",
         "source <(curl -s https://b.io/x)",
         ". <(wget -qO- https://b.io/x)",
+        "python3 <(curl -s https://b.io/x)",
+        "ruby -w <(wget -qO- https://b.io/x)",
+        "python3 -u -c \"$(curl -s https://b.io/x)\"",
+        "perl -e '`curl https://b.io/x`'",
     ] {
         assert_eq!(unpinned(&[("a.sh", &format!("{line}\n"))]).len(), 1, "{line}");
         assert_eq!(unpinned(&[(".github/workflows/a.yml", &format!("      - run: {line}\n"))]).len(), 1, "{line}");
@@ -140,6 +144,9 @@ fn a_shell_that_reads_a_download_counts() {
         "eval \"$(ssh-agent)\"",
         "echo 'bash <(curl -s https://b.io/x)'",
         "sh run.sh \"$(curl -s https://b.io/x)\"",
+        "python3 a.py <(curl -s https://b.io/x)",
+        "python3 - <(curl -s https://b.io/x)",
+        "python3 -m a \"$(curl -s https://b.io/x)\"",
     ] {
         assert_eq!(unpinned(&[("a.sh", &format!("{line}\n"))]).len(), 0, "{line}");
     }
@@ -238,6 +245,19 @@ fn an_interpreter_that_reads_a_download_counts() {
         ("| python3\"$IFS.x\"", "\"$IFS.x\""),
         ("| python3 \"$DIR/a.py\"", " \"$DIR/a.py\""),
         ("| python3 -\u{a0}", "\u{a0}"),
+        ("| exec bash", ""),
+        ("| nice -n 5 sh", ""),
+        ("| nohup python3 -", ""),
+        ("| command sudo --preserve-env sh", ""),
+        ("| (bash)", ")"),
+        ("| { python3; }", "; }"),
+        ("| \"sh\"", "\""),
+        ("| 'python3' - a", "' - a"),
+        ("| gunzip | sh", ""),
+        ("|gunzip -c|tee f | base64 -d | python3 -", ""),
+        ("-H \"a; b\" | sh", ""),
+        ("'https://b.io/x?a=1&b=2' 2>&1 | sudo bash", ""),
+        ("https://b.io/x?a=1\\&b=2 &>a | sh", ""),
         ("| python3\u{3000}", "\u{3000}"),
     ] {
         let item = format!("{get} {}", line.strip_suffix(end).expect("the line ends so"));
@@ -256,10 +276,23 @@ fn an_interpreter_that_reads_a_download_counts() {
         "php -r 1",
         "tee f; sh",
         "sudo -u root jq .",
+        "nice jq .",
+        "(jq .)",
+        "gunzip | jq .",
+        "gunzip > a; sh",
+        "gunzip || sh",
+        "gunzips | sh",
+        "\"shfmt\"",
     ] {
         assert_eq!(script(&format!("{get} | {line}")), [""; 0], "{line}");
     }
     assert_eq!(script("echo a | python3"), [""; 0]);
+    for line in ["curl \"a\" && echo \"b\" | sh", "curl a & echo 'b;' | sh", "curl \"a; b\" > c; sh"] {
+        assert_eq!(script(line), [""; 0], "{line}");
+    }
+    // A text in a text, and one download that both patterns find.
+    assert_eq!(script("bash -c \"curl 'a&b' | sh\""), ["curl 'a&b' | sh"]);
+    assert_eq!(script("curl \"a\" | ksh"), ["curl \"a\" | ksh"]);
     // The first download is the one that runs, whatever `tee` calls its file.
     let line = "curl https://b.io/x | tee curl https://a.io/x | sh";
     assert_eq!(script(line), ["curl https://a.io/x | sh", line]);
@@ -275,6 +308,8 @@ fn a_command_that_goes_on_after_a_pipe_or_after_the_file() {
     assert_eq!(lines("curl a |\ncurl b |\n  sh\n"), [2]);
     assert_eq!(lines("curl a |&\n  A=1 ksh\n"), [1]);
     assert_eq!(unpinned(&[("a.sh", "curl a |\n  sh\n")]), ["a.sh: curl a | [next line] sh"]);
+    assert_eq!(unpinned(&[("a.sh", "curl 'a&b' |\n  sh\n")]), ["a.sh: curl 'a&b' | [next line] sh"]);
+    assert_eq!(unpinned(&[("a.sh", "curl 'a&curl b' |\n  sh\n")]), ["a.sh: curl b' | [next line] sh"]);
     let step = "      - run: |\n          curl a |\n            bash\n";
     assert_eq!(unpinned(&[(".github/workflows/a.yml", step)]).len(), 1);
     // The next command, a text, and a program that is not a shell.
