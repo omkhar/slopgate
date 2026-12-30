@@ -361,6 +361,16 @@ fn another_source_of_a_known_package_counts() {
         ("package.json", npm("b/a@%41"), npm("b/a@%41@1")),
         ("requirements.txt", pip("a @ https://b.io/a.git@%41"), pip("a @ https://b.io/a.git@%41@1")),
         ("requirements.txt", pip("-i https://b.io/a"), pip("-i https://b.io/a\"")),
+        // An address in two lines, and one that a variable holds.
+        ("requirements.txt", pip(""), pip("--index-url https:\\\n//b.io/simple")),
+        ("requirements.txt", pip("-i https:\\\n//b.io/a"), pip("-i https:\\\n//c.io/a")),
+        ("requirements.txt", pip("a==1 \\\n  --hash=b"), pip("--index-url \\\n  \"https://b.io/a\"")),
+        ("requirements.txt", pip("").replace('\n', ""), "a==1\n-i ht\\\ntps://b.io/a\\".to_owned()),
+        ("requirements.txt", pip("# \\"), pip("# \\\n-i ${A}")),
+        ("requirements.txt", pip(""), pip("--index-url=${A}")),
+        ("requirements.txt", pip("--index-url ${A}"), pip("--index-url ${B}")),
+        ("requirements.txt", pip("a @ ${A}"), pip("a @ ${B}://c.io/a")),
+        ("requirements.txt", pip("--pre # ${A}"), pip("--pre ${A}")),
     ] {
         assert!(asks(name, &before, &after), "{before} {after}");
     }
@@ -389,6 +399,9 @@ fn another_source_of_a_known_package_counts() {
         ("requirements.txt", pip("-i https://b.io/simple"), pip("--index-url https://b.io/simple")),
         ("requirements.txt", pip("-ihttps://b.io/simple"), pip("--extra-index-url=https://b.io/simple")),
         ("requirements.txt", pip(""), pip("-r other.txt\n--no-index\na --hash=sha256:b")),
+        ("requirements.txt", pip("a==1 \\\n  --hash=b"), pip("a==2 \\\n  --hash=c \\\n  --hash=d # https:\\")),
+        ("requirements.txt", pip(""), pip("# -i ${A}\n  # -i https:\\\n//b.io/a")),
+        ("requirements.txt", pip("-i https://${A}@b.io/a"), pip("--index-url https://${A}@b.io/a # ${B}")),
     ] {
         assert!(!asks(name, &before, &after), "{before} {after}");
     }

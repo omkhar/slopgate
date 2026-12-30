@@ -346,6 +346,29 @@ pub(crate) fn pins(name: &str, lines: &[String]) -> Vec<Pin> {
     found
 }
 
+/// What a list of requirements does not write out: an address that a backslash splits, or a variable.
+fn in_parts(lines: &[String], found: &mut BTreeSet<String>) {
+    // The lines of one command, with the backslashes in it. A comment has a blank before it.
+    let mut joined = " ".to_owned();
+    for line in lines.iter().map(String::as_str).chain([""]) {
+        joined += line;
+        if line.ends_with('\\') && !line.trim_start().starts_with('#') {
+            continue;
+        }
+        let mut before = "";
+        for word in uncommented(&joined).split_whitespace() {
+            let bare = word.replace(['"', '\'', '\\'], "");
+            let scheme = bare.split("://").next().unwrap_or_default();
+            let is_split = scheme.len() < bare.len() && (word.contains('\\') || before.ends_with('\\'));
+            if is_split || scheme.contains("${") {
+                found.insert(format!("pip:not written out {}", origin(&bare)));
+            }
+            before = word;
+        }
+        " ".clone_into(&mut joined);
+    }
+}
+
 /// The dependencies that `dependencies` does not read, and some that it reads.
 pub(crate) fn more(name: &str, lines: &[String]) -> BTreeSet<String> {
     let base = name.rsplit('/').next().unwrap_or(name);
@@ -376,6 +399,7 @@ pub(crate) fn more(name: &str, lines: &[String]) -> BTreeSet<String> {
                     }
                 }
             }
+            in_parts(lines, &mut found);
             found
         }
         _ if is_workflow(name, base) => unnamed(lines),
