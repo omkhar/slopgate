@@ -300,6 +300,8 @@ pub(crate) struct Pin {
     pub is_commit: bool,
     /// The numbers in the comment beside it that can be its version, without the `v`: some with a dot, some without.
     pub versions: Rc<[String]>,
+    /// The name of the file in the head. The item keeps the old one.
+    pub file: String,
     /// What a report shows when this is a decision.
     pub item: Item,
 }
@@ -339,6 +341,7 @@ pub(crate) fn pins(name: &str, lines: &[String]) -> Vec<Pin> {
                 reference: if is_commit { reference.to_lowercase() } else { reference.to_owned() },
                 is_commit,
                 versions: Rc::clone(&versions),
+                file: name.to_owned(),
                 item: Item::at(name, number + 1, &text),
             });
         }

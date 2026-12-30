@@ -229,6 +229,7 @@ impl Measured {
                 name.clone_into(&mut item.file);
             }
         }
+        self.pins.iter_mut().for_each(|pin| pin.file = renames.get(&pin.file).unwrap_or(&pin.file).clone());
     }
 
     /// What a report shows of the items of one metric.

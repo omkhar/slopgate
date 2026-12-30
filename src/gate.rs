@@ -16,9 +16,11 @@ use crate::{
 /// A change to this metric fails in either direction: the gate may not be edited without a reason.
 const FROZEN: &str = "gate_workflow";
 const COPIES: &str = "duplicate_lines";
-/// Stands for all full commits. No name of a tag or a branch has a blank.
+/// All full commits, and all other references. No name of a tag or a branch has a blank.
 const COMMIT: &str = "a commit";
+const LOOSE: &str = "no commit";
 pattern!(VERSION, r"^v?\d+(?:\.\d+)*$");
+pattern!(NUMBER, r"\d+");
 const MAX_ANNOTATIONS: usize = 10;
 /// How many items of one metric a report names, and how many characters of each. The verdict uses all.
 const MAX_ITEMS: usize = 1000;
@@ -88,12 +90,16 @@ fn moved<'a>(base: &Measured, head: &'a Measured) -> Vec<&'a Item> {
     let mut grown: HashMap<(&str, &str, &str), isize> = HashMap::new();
     for (side, step) in [(base, -1), (head, 1)] {
         for pin in &side.pins {
-            let file = &*pin.item.file;
-            let uses =
-                if pin.is_commit { [(COMMIT, file), (COMMIT, "")] } else { [("", file), (&*pin.reference, file)] };
+            // A file with another name has the same uses as before, but one of a new tag or branch still counts.
+            let (old, file) = (&*pin.item.file, &*pin.file);
+            let (at, all) = if pin.is_commit { (COMMIT, "all commits") } else { (LOOSE, "") };
+            let uses = [(all, old), (at, file), (at, ""), (&*pin.reference, file)];
             uses.into_iter().for_each(|(at, file)| *grown.entry((&*pin.action, at, file)).or_default() += step);
         }
     }
+    let form = |pin: &Pin| NUMBER.replace_all(&pin.reference, "#").into_owned();
+    let loose = base.pins.iter().filter(|pin| !pin.is_commit);
+    let tags: HashSet<_> = loose.map(|pin| (&*pin.action, form(pin))).collect();
     // Dependabot leaves a comment as it is that has only the major version.
     let is_old = |pin: &&Pin| {
         let mut full = pin.versions.iter().filter(|version| version.contains('.')).peekable();
@@ -113,11 +119,12 @@ fn moved<'a>(base: &Measured, head: &'a Measured) -> Vec<&'a Item> {
         if pin.is_commit {
             return !known.contains(&at) && said.contains(at.0) && !new.contains(&at);
         }
-        let file = &*pin.item.file;
+        let file = &*pin.file;
         let more = |at, file| grown.get(&(&*pin.action, at, file)).copied().unwrap_or_default();
         // A use without a commit can go to another version, but it pays for no commit that went.
-        let is_new = || !known.contains(&at) && (more("", file) > 0 || !VERSION.is_match(at.1));
-        let is_lost = || more(COMMIT, file) < 0 || more(COMMIT, "") < 0;
+        let is_version = || VERSION.is_match(at.1) || tags.contains(&(at.0, form(pin)));
+        let is_new = || !known.contains(&at) && (more("", &pin.item.file) > 0 || !is_version());
+        let is_lost = || more(COMMIT, file) < 0 || (more(COMMIT, "") < 0 && more(LOOSE, file) > 0);
         pinned.contains(at.0) && more(at.1, file) > 0 && (is_lost() || is_new())
     };
     head.pins.iter().filter(is_moved).map(|pin| &pin.item).collect()

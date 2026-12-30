@@ -489,7 +489,7 @@ impl Found {
                 deps.entry(printable(&key)).or_insert(&file.name);
             }
             let new = manifest::pins(&file.name, &lines);
-            self.budget.keep(new.iter().map(|pin| 300 + 2 * (pin.action.len() + file.name.len())).sum())?;
+            self.budget.keep(new.iter().map(|pin| 300 + 3 * (pin.action.len() + file.name.len())).sum())?;
             pins.extend(new);
         }
         let known = if late { Vec::new() } else { lint_config(&file.name, &lines, false) };

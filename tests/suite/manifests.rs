@@ -442,6 +442,8 @@ fn a_known_action_at_another_commit_with_the_old_version_counts() {
         (uses(&["OLD", "v1"]), uses(&["v2"])),
         (uses(&["OLD", "v1"]), uses(&["main", "OLD"])),
         (uses(&["OLD", "v1"]), uses(&["v1.x", "OLD"])),
+        (uses(&["OLD", "v1-node20"]), uses(&["v2-deno20", "OLD"])),
+        (uses(&["OLD", "v1-rc1"]), uses(&["v1-rc2"])),
     ] {
         assert!(asks(name, &before, &after), "{before} {after}");
     }
@@ -457,6 +459,9 @@ fn a_known_action_at_another_commit_with_the_old_version_counts() {
         (uses(&["OLD", "v1"]), uses(&["OLD", "v2.0.1"])),
         (uses(&["OLD", "v1"]), uses(&["OLD", "v1", "v1"])),
         (uses(&["OLD", "main", "v1"]), uses(&["v1", "main"])),
+        (uses(&["OLD", "v4.0.0-rc1"]), uses(&["OLD", "v4.0.0-rc12"])),
+        (uses(&["OLD", "release-1.0"]), uses(&["OLD", "release-1.1"])),
+        (uses(&["OLD", "v2-node20"]), uses(&["OLD", "v3-node24"])),
         (uses(&["OLD", "v1", "v1"]), uses(&["OLD", "v2"])),
         (uses(&["OLD # v1.2.0"]), uses(&["OLD"])),
         (uses(&["v1"]), uses(&["NEW # v1"])),
@@ -476,6 +481,13 @@ fn a_known_action_at_another_commit_with_the_old_version_counts() {
     assert!(asks(&[&both, ""], &["", &uses(&["v1", "v1"])]));
     assert!(asks(&[&both, ""], &[&uses(&["v1", "v1"]), &uses(&["OLD"])]));
     assert!(!asks(&[&both, ""], &["", &both]));
+    let beside = |tag: &str| uses(&["OLD", tag]);
+    assert!(!asks(&[&beside("v1-a"), &beside("v1")], &[&beside("v1-a"), &beside("v2-a")]));
+    assert!(asks(&[&beside("v1"), &beside("v1")], &[&beside("v1"), &beside("v2-a")]));
+    // A step that goes is not the version of another file.
+    let (twice, once) = (uses(&["OLD", "OLD"]), uses(&["OLD"]));
+    assert!(!asks(&[&twice, &uses(&["v4"])], &[&once, &uses(&["v5"])]));
+    assert!(asks(&[&twice, &uses(&["v4"])], &[&once, &uses(&["v4", "v4"])]));
     assert!(!asks(&[&both, &tag], &[&both, &uses(&["v1", "v1"])]));
     let base = measured(&[(name, &uses(&["OLD # v1.0"]))]);
     let head = measured(&[(name, &uses(&["NEW # v1.0"]))]);

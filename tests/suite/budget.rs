@@ -76,7 +76,7 @@ fn a_line_that_other_readers_end_and_a_long_one_cost() {
 #[test]
 fn a_pin_costs() {
     let pin = format!("on: push\njobs:\n  a:\n    steps:\n      - uses: octo/tool@{} # v1\n", "a".repeat(40));
-    assert_eq!(price(&[(".github/workflows/a.yml", &pin)]), (15_132, 364));
+    assert_eq!(price(&[(".github/workflows/a.yml", &pin)]), (15_132, 396));
 }
 
 #[test]

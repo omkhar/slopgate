@@ -411,6 +411,23 @@ fn a_file_with_another_name_is_compared_with_its_old_self() {
 }
 
 #[test]
+fn a_file_with_another_name_has_the_same_uses_of_an_action() {
+    let uses = |pins: &[&str]| -> String {
+        let steps: String = pins.iter().map(|pin| format!("      - uses: b/a@{pin}\n")).collect();
+        let rest: String = (0..40).map(|at| format!("      - run: make step-{at}\n")).collect();
+        format!("on: push\njobs:\n  a:\n    steps:\n{steps}{rest}")
+    };
+    let pin = "1".repeat(40);
+    let (alone, both) = (uses(&[&pin]), uses(&[&pin, "v4"]));
+    for (after, code) in [(both.clone(), 0), (uses(&["v4", "v4"]), 1), (uses(&[&pin, "v5"]), 1)] {
+        let repo = Repo::new(&[(".github/workflows/a.yml", &alone), (".github/workflows/b.yml", &both)]);
+        repo.git(&["rm", "-q", "-r", ".github"]);
+        repo.commit(&[(".github/workflows/c.yml", &after)], "another name");
+        assert_eq!(self::code(&repo.ci(&repo.base_sha, "pull_request")), code, "{after}");
+    }
+}
+
+#[test]
 fn a_report_names_a_bounded_number_of_items() {
     let marks = "x = 1  # noqa\n".repeat(1001);
     let long = format!("x = 1  # TODO {}\n", "a".repeat(5000));
