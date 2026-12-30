@@ -467,6 +467,11 @@ fn dependencies(file: &Tracked, roles: Option<&BTreeSet<&str>>, odd: Option<&[St
     found.chain(known.flatten().map(|dep| printable(&dep))).chain(named).chain(images).collect()
 }
 
+/// Whether version 2.5.0 does not read this file at all.
+fn is_newly_read(name: &str) -> bool {
+    manifest::is_late(name) && !crate::TEST.is_match(name)
+}
+
 /// Whether copies in this file count. Samples that tests read look alike on purpose.
 fn is_searched(file: &Tracked) -> bool {
     file.kind == Kind::Test && SOURCE.contains(&file.suffix.as_str()) && !FIXTURE.is_match(&file.name)
@@ -496,13 +501,16 @@ impl Found {
         } else {
             format!("{} {why} {}", printable(name), if odd { blob } else { "" })
         };
-        self.add("unmeasured_files", Item { key, ..Item { shown: Some(Item::unread(name).key), ..Item::unread(name) } })
+        let item = Item { key, ..Item { shown: Some(Item::unread(name).key), ..Item::unread(name) } };
+        let is_new = is_newly_read(name) || why == "pointer" || (why == "archived" && !manifest::is_manifest(name));
+        self.add("unmeasured_files", if is_new { item.newer() } else { item })
     }
 
     /// A line that no pattern reads. Another text in it is another item.
     fn too_long(&mut self, name: &str, number: usize, text: u64) -> Option<()> {
         let item = Item::at(name, number + 1, "a line too long to read");
-        self.add("unmeasured_files", item.keyed(&format!("a line too long to read {text:016x}")))
+        let item = item.keyed(&format!("a line too long to read {text:016x}"));
+        self.add("unmeasured_files", if is_newly_read(name) { item.newer() } else { item })
     }
 
     /// What one file has: marks, settings, dependencies, the gate, packages and code that does nothing.
@@ -537,7 +545,7 @@ impl Found {
             pins.extend(new);
         }
         // A mark in a `go.work` turns nothing off, and it would pay for one in code.
-        if manifest::is_late(&file.name) && !crate::TEST.is_match(&file.name) {
+        if is_newly_read(&file.name) {
             return Some(());
         }
         let known = if late { Vec::new() } else { lint_config(&file.name, lines, false) };
@@ -571,13 +579,8 @@ impl Found {
             }
         }
         for (line, package) in unpinned::find(file, &mut long) {
-            let mut item = Item::at(&file.name, line, &package.replace('\n', ""));
-            if package.contains('\n') {
-                item.shown = Some(item.key.clone());
-                item.key.push('\n');
-                item.is_old = false;
-            }
-            self.add("unpinned_packages", item)?;
+            let item = Item::at(&file.name, line, &package.replace('\n', ""));
+            self.add("unpinned_packages", if package.contains('\n') { item.newer() } else { item })?;
         }
         // The gate and the shell can join the same lines.
         long.sort_unstable();

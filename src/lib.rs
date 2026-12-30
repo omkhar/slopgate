@@ -195,6 +195,12 @@ impl Item {
         Self::at(file, 0, "cannot be read")
     }
 
+    /// The same item with the mark of one that version 2.5.0 does not find, so that it pays for none of that version.
+    fn newer(self) -> Self {
+        let shown = self.text().to_owned();
+        Self { key: self.key + "\n", shown: Some(shown), is_old: false, ..self }
+    }
+
     /// The key and where the name of its file ends in it, so that no name of another file makes the same item.
     fn identity(&self) -> (&str, usize) {
         let file = printable(&self.file);

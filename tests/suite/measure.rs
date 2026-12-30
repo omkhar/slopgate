@@ -955,3 +955,30 @@ fn each_edit_of_the_addresses_of_submodules_counts_and_nothing_reads_them() {
         assert_eq!(failing(&base, &repo.measure()), ["unmeasured_files"], "{text}");
     }
 }
+
+#[test]
+fn an_unreadable_file_has_a_mark_where_version_2_5_0_reads_none() {
+    let long = "x".repeat(4096);
+    let format = "$Format:%H$\n";
+    let pointer = format!("version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize 9\n", "a".repeat(64));
+    let big = "// a line\n".repeat(120_000);
+    for (name, text, is_new) in [
+        (".github/a.yml", format, true),
+        (".github/workflows/a.yml", format, false),
+        ("a.sh", format, true),
+        ("go.mod", format, false),
+        ("go.work", &long, true),
+        ("a.sh", &long, false),
+        ("a.sh", &pointer, true),
+        ("go.work", &big, true),
+        ("a.go", &big, false),
+        (".github/tests/a.pl", &big, false),
+        (".github/tests/go.work", &big, false),
+    ] {
+        let head = measured(&[(".gitattributes", "* export-subst\n"), (name, text)]);
+        let items = &head.more["unmeasured_files"];
+        assert_eq!(items.len(), 1, "{name}");
+        assert_eq!((items[0].key.ends_with('\n'), items[0].is_old), (is_new, !is_new), "{name}");
+        assert!(!items[0].text().ends_with('\n'));
+    }
+}
