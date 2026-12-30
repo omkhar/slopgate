@@ -223,7 +223,8 @@ impl Measured {
     /// that moves to another folder points at another file, so it stays.
     pub fn follow(&mut self, renames: &HashMap<String, String>) {
         let folder = |name: &str| name.rsplit_once('/').map_or("", |(folder, _)| folder).to_owned();
-        for item in self.more.values_mut().flatten() {
+        // The checkout as a whole is no file, also when a file has this name.
+        for item in self.more.values_mut().flatten().filter(|item| item.file != CHECKOUT) {
             let Some(name) = renames.get(&item.file) else { continue };
             if let Some(rest) = item.key.strip_prefix(&printable(&item.file))
                 && (folder(name) == folder(&item.file) || !rest.contains(more::LINK))
@@ -232,7 +233,11 @@ impl Measured {
                 name.clone_into(&mut item.file);
             }
         }
-        self.pins.iter_mut().for_each(|pin| pin.file = renames.get(&pin.file).unwrap_or(&pin.file).clone());
+        self.pins.iter_mut().for_each(|pin| {
+            if let Some(name) = renames.get(&*pin.file) {
+                pin.file = name.as_str().into();
+            }
+        });
     }
 
     /// What a report shows of the items of one metric.

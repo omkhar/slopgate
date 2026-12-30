@@ -132,11 +132,14 @@ fn is_plain(download: &str) -> bool {
     DOWNLOAD.find(download).is_some_and(|known| known.len() == download.len())
 }
 
+// An option that makes one of these programs start another one.
+pattern!(STARTS, r"\s--|^tar\b(?:\s+\w*|.*\s-\w*)[IF]");
+
 /// Whether the shell at the start of `text` runs a harmless script of its own, for which the download is only data.
 fn has_own_script(shell: &regex::Captures, text: &str) -> bool {
     // The pattern of a shell takes the sign after its name too.
     let rest = &text[text[..shell[0].len()].trim_end().len()..];
-    OWN_SCRIPT.captures(rest).is_some_and(|hit| !MAY_RUN.is_match(&hit[1]) && !hit[1].contains(" --"))
+    OWN_SCRIPT.captures(rest).is_some_and(|hit| !MAY_RUN.is_match(&hit[1]) && !STARTS.is_match(&hit[1]))
 }
 
 /// The item of a download and of the program at the start of `text` that runs it. One that only the newer patterns read has a

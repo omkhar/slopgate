@@ -301,7 +301,7 @@ pub(crate) struct Pin {
     /// The numbers in the comment beside it that can be its version, without the `v`: some with a dot, some without.
     pub versions: Rc<[String]>,
     /// The name of the file in the head. The item keeps the old one.
-    pub file: String,
+    pub file: Rc<str>,
     /// What a report shows when this is a decision.
     pub item: Item,
 }
@@ -321,7 +321,7 @@ fn versions(comment: &str) -> Rc<[String]> {
 
 /// The actions that a workflow or an action uses, but not those in the checkout and no images.
 pub(crate) fn pins(name: &str, lines: &[String]) -> Vec<Pin> {
-    let mut found = Vec::new();
+    let (mut found, file) = (Vec::new(), Rc::from(name));
     if !is_workflow(name, name.rsplit('/').next().unwrap_or(name)) {
         return found;
     }
@@ -341,7 +341,7 @@ pub(crate) fn pins(name: &str, lines: &[String]) -> Vec<Pin> {
                 reference: if is_commit { reference.to_lowercase() } else { reference.to_owned() },
                 is_commit,
                 versions: Rc::clone(&versions),
-                file: name.to_owned(),
+                file: Rc::clone(&file),
                 item: Item::at(name, number + 1, &text),
             });
         }
@@ -359,14 +359,14 @@ fn in_parts(lines: &[String], found: &mut BTreeSet<String>) {
             continue;
         }
         // The last word that is more than a backslash, and the last one of all.
-        let (mut before, mut last) = ("", "");
+        let (mut before, mut last) = (String::new(), "");
         for word in uncommented(&joined).split_whitespace() {
             let bare = word.replace(['"', '\'', '\\'], "");
             let scheme = bare.split("://").next().unwrap_or_default();
             let is_split = scheme.len() < bare.len() && (word.contains('\\') || last.ends_with('\\'));
             // A variable can also be a version, a part of a marker, a hash or the name of another list.
             let is_held = scheme.split_once("${").is_some_and(|(head, _)| {
-                let option = if head.starts_with('-') { head } else { before };
+                let option = if head.starts_with('-') { head } else { &before };
                 let is_plain =
                     ["-r", "-c", "--r", "--c", "--h", "--no-b", "--o"].iter().any(|name| option.starts_with(name));
                 // The extras of a folder: they are no address.
@@ -378,8 +378,7 @@ fn in_parts(lines: &[String], found: &mut BTreeSet<String>) {
                 found.insert(format!("pip:not written out {}", origin(&bare)));
             }
             last = word;
-            let part = word.trim_end_matches('\\');
-            before = if part.is_empty() { before } else { part };
+            before = if bare.is_empty() { before } else { bare };
         }
         " ".clone_into(&mut joined);
     }

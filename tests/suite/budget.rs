@@ -1,7 +1,7 @@
 //! What the search beside the floor costs. Each sum is pinned to the unit, because a part that costs nothing is a part
 //! that can make the gate slow.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use slopgate::{Item, Measured, Tools, gate, measure_within};
 
@@ -76,7 +76,7 @@ fn a_line_that_other_readers_end_and_a_long_one_cost() {
 #[test]
 fn a_pin_costs() {
     let pin = format!("on: push\njobs:\n  a:\n    steps:\n      - uses: octo/tool@{} # v1\n", "a".repeat(40));
-    assert_eq!(price(&[(".github/workflows/a.yml", &pin)]), (15_132, 396));
+    assert_eq!(price(&[(".github/workflows/a.yml", &pin)]), (15_132, 364));
 }
 
 #[test]
@@ -147,13 +147,16 @@ fn a_change_of_a_base_that_ends_the_budget_can_hide_a_gate_that_went() {
     let gate = "runs:\n  steps:\n    - run: \"slopg\\x61te ci\"\n";
     let repo = Repo::new(&[(".github/actions/x/action.yml", gate), ("a.py", "x = 1\n")]);
     let read = |kept: usize| measure_within(&repo.root, &Tools::default(), usize::MAX, kept).expect("git works");
-    let (cut, whole) = (read(0), read(usize::MAX));
+    let (cut, whole, mut renamed) = (read(0), read(usize::MAX), read(0));
+    renamed.follow(&HashMap::from([("the whole checkout".to_owned(), "a.txt".to_owned())]));
     assert!(failing(&cut, &cut, &[]).0, "nothing changes");
     repo.git(&["rm", "-q", "-r", ".github"]);
     let head = read(usize::MAX);
     assert_eq!(failing(&whole, &head, &[]), (false, false), "the whole base names the gate");
     assert_eq!(failing(&cut, &head, &[]), (false, true));
     assert!(failing(&cut, &head, &["gate_workflow"]).0);
+    // A file with the name of this item can be renamed.
+    assert_eq!(failing(&renamed, &head, &[]), (false, true));
     // The decision about the size says nothing about the gate.
     repo.write(".github/tests/a.bin", "x\n");
     repo.git(&["add", "-A"]);
