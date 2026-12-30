@@ -110,6 +110,9 @@ pattern!(
 // A comment, or a text that is only shown, at the end of a line. Before it nothing starts a text that could hold it.
 pattern!(SHOWN, r#"^([^"'`\\{]*?)(?:(?:;|&&|\|\|)\s*echo\s+(?:"[^"`$\\]*"|'[^']*')\s*|\s#.*)$"#);
 pattern!(HERE, r#"<<-?\s*(?:(\w+)|"(\w+)"|'(\w+)')"#);
+// The same with each word that is whole, and a key of YAML, after which no such text can follow in the next lines.
+pattern!(ANY_HERE, r#"<<-?\s*(?:([^\s;&|()<>"'\\$`]+)|"([^"\\$`]+)"|'([^']+)')(?:[\s;&|()<>]|$)"#);
+pattern!(KEY, r"^\s*(?:-\s+)*[\w-]+:\s");
 // These only write what they read, and nothing else in the line may run it.
 pattern!(WRITES, r"(?:^|[\s(])(?:cat|tee)\s[^;&|]*<<");
 // The start of a comment.
@@ -151,7 +154,8 @@ impl Texts {
         // The shell does not run what has a backslash before it.
         let bare = if self.wide { ESCAPED.replace_all(text, "") } else { text.into() };
         let left = !text.is_empty() && line.len() - line.trim_start().len() < *column;
-        if left || (*open && (bare.contains("$(") || bare.contains('`'))) {
+        let goes_on = self.wide && bare.ends_with("$\\");
+        if left || (*open && (goes_on || bare.contains("$(") || bare.contains('`'))) {
             (self.here, self.unsure) = (None, true);
             return false;
         }
@@ -163,9 +167,10 @@ impl Texts {
     fn without<'a>(&mut self, line: &'a str, yaml: bool) -> &'a str {
         let bare = code(line);
         if !self.unsure
-            && let [op] = &HERE.captures_iter(line).collect::<Vec<_>>()[..]
+            && let [op] = &(if self.wide { &ANY_HERE } else { &HERE }).captures_iter(line).collect::<Vec<_>>()[..]
             && bare.matches("<<").count() == 1
             && (WRITES.is_match(&bare) || self.wide && SAYS.is_match(&bare))
+            && !(self.wide && yaml && KEY.is_match(line))
             && !MAY_RUN.is_match(line)
             && bare.matches('|').count() == READER.find_iter(&bare).count()
         {
@@ -439,9 +444,11 @@ pub(crate) fn find(file: &Tracked, long: &mut Vec<(usize, u64)>) -> Vec<(usize, 
             let apart = Some(apart.as_str()).filter(|text| text.contains('\n'));
             let mut here: Vec<(usize, String)> = Vec::new();
             for text in [Some(&*read), apart].into_iter().flatten() {
-                let (text, count) = (EXPRESSION.replace_all(text, "$$0"), here.len());
+                let count = here.len();
+                // The line ends of the second text can make it longer than a pattern takes.
                 for line in text.split('\n') {
-                    let more = words::read(&mut files, start + 1, line, &texts_here);
+                    let line = EXPRESSION.replace_all(line, "$$0");
+                    let more = words::read(&mut files, start + 1, &line, &texts_here);
                     let more: Vec<_> = more.into_iter().filter(|item| !here[..count].contains(item)).collect();
                     here.extend(more);
                 }
@@ -457,8 +464,18 @@ pub(crate) fn find(file: &Tracked, long: &mut Vec<(usize, u64)>) -> Vec<(usize, 
         }
         joined.clear();
     }
-    for (number, line) in said.held {
-        found.extend(words::read(&mut files, number + 1, &line, &[]));
+    // A text without an end can hold commands.
+    let mut command = String::new();
+    for (number, line) in said.held.into_iter().chain([(file.lines.len(), String::new())]) {
+        command += line.strip_suffix('\\').unwrap_or(&line);
+        if line.ends_with('\\') {
+            continue;
+        }
+        // A longer one is an item already.
+        if command.len() < LIMIT {
+            found.extend(words::read(&mut files, number + 1, &command, &[]));
+        }
+        command.clear();
     }
     for (number, line) in texts.held {
         found.extend(on_line(&line, shell, posix).into_iter().map(|package| (number + 1, package)));
