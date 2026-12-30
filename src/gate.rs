@@ -6,7 +6,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use crate::{
-    GATED, Item, Measured, Result, Tools,
+    CHECKOUT, GATED, Item, Measured, Result, Tools,
     copies::{self, Copy, Row},
     git,
     manifest::Pin,
@@ -161,8 +161,11 @@ fn additions<'a>(base: &'a Measured, head: &'a Measured, metric: &str) -> (Vec<&
         new.extend(minus(plain(head), plain(base)));
     }
     // An item with a line is a job name, and one that goes hides nothing.
-    let gone = || minus(of(base), of(head)).into_iter().filter(|item| item.line == 0).collect();
-    (new, if metric == FROZEN { gone() } else { Vec::new() })
+    let gone = minus(of(base), of(head)).into_iter().filter(|item| item.line == 0);
+    // Nobody can say what went from a base that was not read to its end, so each change of it counts.
+    let unread = |side: &'a Measured| side.more.get("unmeasured_files").map_or(&[][..], Vec::as_slice);
+    let unread = minus(unread(base), unread(head)).into_iter().filter(|item| base.is_cut && item.file == CHECKOUT);
+    (new, if metric == FROZEN { gone.chain(unread).collect() } else { Vec::new() })
 }
 
 /// The start of a very long text.

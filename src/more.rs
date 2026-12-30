@@ -6,7 +6,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use crate::{
-    GATE_ACTION, GITHUB, Item, Kind, Measured, SECURITY_SUPPRESSION, SKIP, SOURCE, SUPPRESSION, TODO, Tracked,
+    CHECKOUT, GATE_ACTION, GITHUB, Item, Kind, Measured, SECURITY_SUPPRESSION, SKIP, SOURCE, SUPPRESSION, TODO,
+    Tracked,
     budget::Budget,
     copies, hash, hollow, idle, is_code, lint_config, manifest,
     piece::{LIMIT, cost},
@@ -662,7 +663,7 @@ pub(crate) fn find(
         // What was found so far stays. Nobody has seen the rest, so any other entry in the index is another item.
         (measured.copies, measured.copied_files, measured.is_cut) = (Vec::new(), Vec::new(), true);
         let all = hash(blobs);
-        let item = Item::at("the whole checkout", 0, "too much to read");
+        let item = Item::at(CHECKOUT, 0, "too much to read");
         let key = format!("{} {all:016x}", item.key);
         let item = Item { shown: Some(item.key), key, ..item };
         found.items.entry("unmeasured_files").or_default().push(item);

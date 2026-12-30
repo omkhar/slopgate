@@ -136,3 +136,28 @@ fn a_base_that_ends_the_budget_shows_no_pin_that_stayed() {
     let asked = gate::compare(&base, &head, &BTreeSet::new(), &["dependencies"]);
     assert_eq!(asked.new.len(), 1);
 }
+
+#[test]
+fn a_change_of_a_base_that_ends_the_budget_can_hide_a_gate_that_went() {
+    let failing = |base: &Measured, head: &Measured, allowed: &[&str]| {
+        let allowed: BTreeSet<String> = allowed.iter().map(|&metric| metric.to_owned()).collect();
+        let verdict = gate::compare(base, head, &allowed, &["gate_workflow", "unmeasured_files"]);
+        (verdict.ok, verdict.report.contains(&format!("`gate_workflow` removed {TOO_MUCH}")))
+    };
+    let gate = "runs:\n  steps:\n    - run: \"slopg\\x61te ci\"\n";
+    let repo = Repo::new(&[(".github/actions/x/action.yml", gate), ("a.py", "x = 1\n")]);
+    let read = |kept: usize| measure_within(&repo.root, &Tools::default(), usize::MAX, kept).expect("git works");
+    let (cut, whole) = (read(0), read(usize::MAX));
+    assert!(failing(&cut, &cut, &[]).0, "nothing changes");
+    repo.git(&["rm", "-q", "-r", ".github"]);
+    let head = read(usize::MAX);
+    assert_eq!(failing(&whole, &head, &[]), (false, false), "the whole base names the gate");
+    assert_eq!(failing(&cut, &head, &[]), (false, true));
+    assert!(failing(&cut, &head, &["gate_workflow"]).0);
+    // The decision about the size says nothing about the gate.
+    repo.write(".github/tests/a.bin", "x\n");
+    repo.git(&["add", "-A"]);
+    assert_eq!(failing(&cut, &read(0), &["unmeasured_files"]), (false, true));
+    // A checkout that is too much to read now does not say that anything went.
+    assert_eq!(failing(&head, &read(0), &["unmeasured_files"]), (true, false));
+}

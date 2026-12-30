@@ -128,6 +128,9 @@ re!(TOOL_KEY, r"^(ruff|mypy|pylint|pyright|bandit|coverage|vulture)[.=]");
 // Only a full commit with a plain version comment, and only a known label of an Ubuntu runner. Anything else stays in the shape.
 re!(PIN, r"^(\s*-?\s*uses:\s*[^@\s]+)@[0-9a-f]{40} +# *v?[0-9][0-9A-Za-z.+-]*$");
 re!(RUNNER, r"^(\s*runs-on:) +ubuntu-(?:latest|2[46]\.04(?:-arm)?)$");
+/// The name that a report gives to a checkout that is too much to read.
+const CHECKOUT: &str = "the whole checkout";
+
 /// The gate can hold its pins in this composite action, so each file in it belongs to the gate.
 const GATE_ACTION: &str = ".github/actions/slopgate/";
 

@@ -108,7 +108,7 @@ fn a_search_that_is_too_long_needs_a_decision_and_the_floor_still_counts() {
         assert_eq!(failing(&first, &within()), NOTHING);
         // Nobody has seen what an edit adds.
         repo.commit(&[("tests/many0.py", "a = 1\n")], "an edit");
-        assert_eq!(failing(&first, &within()), ["unmeasured_files"]);
+        assert_eq!(failing(&first, &within()), ["unmeasured_files", "gate_workflow"]);
         repo.commit(&[("b.py", &app)], "a copy in the code");
         assert!(failing(&base, &within()).contains(&"duplicate_lines"));
         repo.git(&["rm", "-q", "b.py"]);
