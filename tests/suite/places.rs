@@ -42,6 +42,10 @@ fn another_registry_of_npm_counts() {
         (".yarnrc.yml", "", "npmRegistryServer: ${A:-b}\n"),
         (".yarnrc.yml", "a:\n  b:\n    npmRegistryServer: http://b.io\n", "npmRegistryServer: http://b.io\n"),
         (".yarnrc.yml", "", "plugins:\n  - path: a.cjs\n    spec: \"https://b.io/a.js\"\n"),
+        (".npmrc", "", "proxy=http://127.0.0.1:1\rregistry=https://b.io/\n"),
+        (".npmrc", "", "my-proxy=http://b.io/\n"),
+        (".yarnrc.yml", "", "httpProxy: \"http://127.0.0.1:1\"\nnpmRegistryServer: \"https://b.io\"\n"),
+        (".yarnrc.yml", "", "{httpProxy: \"http://127.0.0.1:1\", npmRegistryServer: \"https://b.io\"}\n"),
     ] {
         assert!(changed(name, before, after), "{before} {after}");
     }
@@ -57,6 +61,9 @@ fn another_registry_of_npm_counts() {
         (".yarnrc.yml", "", "approvedGitRepositories:\n  - \"https://github.com/a/b.git\"\n  - ssh://git@b.io/a\n"),
         (".yarnrc.yml", "", "npmRegistries:\n  \"https://registry.npmjs.org\":\n    npmAlwaysAuth: true\n"),
         (".yarnrc.yml", "spec: \"https://b.io/v/1.0.0/a.js\"\n", "spec: \"https://b.io/v/1.1.0/a.js\"\n"),
+        (".yarnrc.yml", "", "httpProxy: \"http://127.0.0.1:1\"\nhttpsProxy: 'socks5://b.io:1'\n"),
+        (".npmrc", "", "proxy=http://127.0.0.1:1/\nhttps-proxy = http://b.io:1\n"),
+        (".yarnrc", "", "https-proxy \"http://b.io:1\"\n"),
         ("tests/.npmrc", "", "registry=https://b.io/\n"),
         ("a.yml", "", "registry: https://b.io/\n"),
     ] {

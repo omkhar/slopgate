@@ -78,6 +78,8 @@ pattern!(
 pattern!(FROM, r"(?i)^\s*(?:from\s+(?:--\S+\s+)*(\S+)(?:\s+as\s+(\S+))?|copy\s.*?--from=(\S+))");
 // A line without quotes that sets a registry of npm or has an address, and one that sets the usual registry.
 pattern!(REGISTRY, r"(?i)registry\w*\s*[=:]\s*\S|://");
+// It names no place for packages.
+pattern!(PROXY, r"(?i)^\s*(?:https?-?)?proxy(?:\s*[=:]\s*|\s+)\w+://\S*\s*$");
 pattern!(USUAL, r"https://registry\.(?:npmjs\.(?:org|com)|yarnpkg\.com)/?:?$|^\s*-\s+[\w+]+://");
 re!(SEPARATORS, r"[-_.]+");
 
@@ -314,7 +316,7 @@ fn sources(base: &str, text: &str) -> Option<BTreeSet<String>> {
 fn registries(lines: &[String]) -> BTreeSet<String> {
     let lines = lines.iter().filter(|line| !line.trim_start().starts_with(['#', ';']));
     let bare = lines.map(|line| unescaped(uncommented(line)).replace(['"', '\'', '\\'], ""));
-    let set = bare.filter(|line| REGISTRY.is_match(line) && !USUAL.is_match(line.trim_end()));
+    let set = bare.filter(|line| REGISTRY.is_match(line) && !USUAL.is_match(line.trim_end()) && !PROXY.is_match(line));
     set.map(|line| format!("npm:index {}\n", origin(line.trim_end()))).collect()
 }
 

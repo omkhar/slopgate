@@ -959,7 +959,7 @@ fn each_edit_of_the_addresses_of_submodules_counts_and_nothing_reads_them() {
 #[test]
 fn an_unreadable_file_has_a_mark_where_version_2_5_0_reads_none() {
     let long = "x".repeat(4096);
-    let format = "$Format:%H$\n";
+    let format = "$Format:%B$\n";
     let pointer = format!("version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize 9\n", "a".repeat(64));
     let big = "// a line\n".repeat(120_000);
     for (name, text, is_new) in [
@@ -981,4 +981,31 @@ fn an_unreadable_file_has_a_mark_where_version_2_5_0_reads_none() {
         assert_eq!((items[0].key.ends_with('\n'), items[0].is_old), (is_new, !is_new), "{name}");
         assert!(!items[0].text().ends_with('\n'));
     }
+}
+
+#[test]
+fn a_hash_or_a_date_in_an_archive_hides_nothing_in_a_script() {
+    let count = |name: &str, text: &str| {
+        measured(&[(".gitattributes", "* export-subst\n"), (name, text)])
+            .more
+            .get("unmeasured_files")
+            .map_or(0, Vec::len)
+    };
+    for (text, expected) in [
+        ("A='$Format:%H$'", 0),
+        ("A='$Format:%h %ci, %at_%cd$'\nB=$Format:%T$", 0),
+        ("A='$Format:%H$'\nB='$Format:%D$'", 1),
+        ("A='$Format:%s$'", 1),
+        ("A='$Format:%an$'", 1),
+        ("A='$Format:%(describe)$'", 1),
+        ("A='$Format:%h%n$'", 1),
+        ("A='$Format:%h a$'", 1),
+        ("A='$Format:%h\n%h$'", 1),
+        ("A='$Format:%h", 1),
+    ] {
+        assert_eq!(count("a.sh", text), expected, "{text}");
+    }
+    // An action and a manifest are read from the archive.
+    assert_eq!(count(".github/a.yml", "a: $Format:%H$\n"), 1);
+    assert_eq!(count(".github/a.sh", "A='$Format:%H$'\n"), 1);
 }

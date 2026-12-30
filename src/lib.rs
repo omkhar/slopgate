@@ -115,6 +115,8 @@ re!(
 // Lines that carry no logic of their own: comments, imports, lone strings and lone brackets.
 re!(NOT_LOGIC, r#"^(#|//|/\*|\*|import\b|from\b|package\b|use\b|"[^"]*",?$|'[^']*',?$|[^A-Za-z0-9]*$)"#);
 re!(WORD, r"[A-Za-z_]\w*");
+// Only hashes and dates.
+re!(STAMP, r"^(?:%(?:[HhTtPp]|[ac][dtiIs])|[ .,:_-])*$");
 re!(
     LINT_FILE,
     r"^\.?(shellcheckrc|golangci\.(ya?ml|toml|json)|ruff\.toml|flake8|pylintrc|mypy\.ini|pyrightconfig\.json|bandit(\.ya?ml)?|eslintrc(\.[a-z]+)?|eslintignore|eslint\.config\.[cm]?[jt]s|biome\.jsonc?|zizmor\.ya?ml|semgrepignore|gitleaksignore|gitleaks\.toml|trivyignore|hadolint\.ya?ml|yamllint(\.ya?ml)?|markdownlint(\.[a-z0-9-]+)?|markdownlintignore|clippy\.toml|staticcheck\.conf|actionlint\.ya?ml|codespellrc|stylelintrc(\.[a-z]+)?|osv-scanner\.toml)$"
@@ -138,6 +140,13 @@ const CHECKOUT: &str = "the whole checkout";
 const GATE_ACTION: &str = ".github/actions/slopgate/";
 
 /// The folder of a file, or nothing at the root.
+/// Whether an archive holds another text in place of a `$Format:...$`. In a script, a hash or a date is no command.
+fn is_rewritten(bytes: &[u8], runs: bool) -> bool {
+    let text = String::from_utf8_lossy(bytes);
+    let mut formats = text.split("$Format:").skip(1);
+    formats.any(|rest| runs || rest.split_once('$').is_none_or(|(format, _)| !STAMP.is_match(format)))
+}
+
 fn folder(name: &str) -> &str {
     name.rsplit_once('/').map_or("", |(folder, _)| folder)
 }
@@ -430,7 +439,7 @@ fn tracked(root: &Path, budget: &Budget) -> Result<(Vec<Tracked>, Vec<String>, U
         // A runner can load an action from the archive, where git replaces each `$Format:...$` by text that is not read.
         let runs = github || manifest::is_manifest(name);
         let shell = matches!(suffix.as_str(), ".sh" | ".bash");
-        if has("export-subst") && (runs || shell) && bytes.windows(8).any(|text| text == b"$Format:") {
+        if has("export-subst") && (runs || shell) && is_rewritten(&bytes, runs) {
             silent.push((name.to_owned(), "archived"));
         }
         // Git LFS holds the text elsewhere. It reads a pointer with any blanks before it.
