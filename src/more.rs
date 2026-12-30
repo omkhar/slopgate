@@ -487,8 +487,9 @@ impl Found {
         let lines = if odd.is_some() { Cow::Owned(split(&['\r'])) } else { Cow::Borrowed(&file.lines[..]) };
         if !late && file.kind != Kind::Test {
             for dep in dependencies(file, odd.as_deref()) {
-                // The names in a `go.mod` can hold any text, but no older item has the end of a line in it.
-                let end = if dep.starts_with(manifest::IN_PARTS) { "\n" } else { "" };
+                // The name of a file or of a module can hold the text of any item, but no older item has the end of a line.
+                let is_newer = dep.starts_with(manifest::IN_PARTS) || dep.starts_with("action:an image of the job ");
+                let end = if is_newer { "\n" } else { "" };
                 let key = if dep.starts_with("action:") { dep } else { format!("{}: {dep}", file.name) };
                 self.budget.keep(100 + key.len())?;
                 deps.entry(printable(&key) + end).or_insert(&file.name);
@@ -529,7 +530,12 @@ impl Found {
             }
         }
         for (line, package) in unpinned::find(file, &mut long) {
-            self.add("unpinned_packages", Item::at(&file.name, line, &package))?;
+            let mut item = Item::at(&file.name, line, &package.replace('\n', ""));
+            if package.contains('\n') {
+                item.shown = Some(item.key.clone());
+                item.key.push('\n');
+            }
+            self.add("unpinned_packages", item)?;
         }
         // The gate and the shell can join the same lines.
         long.sort_unstable();

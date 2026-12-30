@@ -153,7 +153,8 @@ fn run(download: &str, between: &str, text: &str) -> Option<String> {
     let hit = plain.or_else(|| MORE_RUNS.captures(text).filter(|hit| !has_own_script(hit, text)))?;
     // A dash with a quote keeps it, so that it does not pay for a plain one.
     let ends = |c: char| hit.get(2).is_none() && (c.is_whitespace() || ";&|)>#\"'`".contains(c));
-    Some(format!("{mark}{download} {between}{}", hit.get(1)?.as_str().trim_end_matches(ends)))
+    let end = if mark.is_empty() { "" } else { "\n" };
+    Some(format!("{mark}{download} {between}{}{end}", hit.get(1)?.as_str().trim_end_matches(ends)))
 }
 
 /// The downloads that end in a pipe, those that `DOWNLOAD` finds last. Each has the rest of the line.
@@ -169,7 +170,8 @@ fn piped(line: &str) -> impl Iterator<Item = String> {
     texts.filter(|text| text.starts_with(MARK) || PIPED.find(text).is_none_or(|known| known.start() > 0))
 }
 
-/// The unpinned packages that one line fetches, and whether a manifest names each.
+/// The unpinned packages that one line fetches, and whether a manifest names each. One that only a newer pattern finds has
+/// the end of a line in it.
 fn on_line(line: &str, shell: bool) -> Vec<String> {
     let line = &*EXPRESSION.replace_all(line, "$$0");
     if if shell { SAID.is_match(line) } else { !ARGUMENT.is_match(line) } {
@@ -180,7 +182,8 @@ fn on_line(line: &str, shell: bool) -> Vec<String> {
         return found;
     }
     found.extend(BRANCH.captures_iter(line).map(|hit| hit[1].to_owned()));
-    found.extend(TAKEN.find_iter(line).chain(MORE_TAKEN.find_iter(line)).map(|hit| hit.as_str().to_owned()));
+    found.extend(TAKEN.find_iter(line).map(|hit| hit.as_str().to_owned()));
+    found.extend(MORE_TAKEN.find_iter(line).map(|hit| format!("{}\n", hit.as_str())));
     found.extend(PIPED.find_iter(line).map(|hit| hit.as_str().to_owned()));
     found.extend(piped(line));
     for hit in INSTALL.captures_iter(line) {

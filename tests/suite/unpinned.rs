@@ -1,3 +1,5 @@
+use slopgate::Item;
+
 use crate::common::{Files, failing, keys, measured};
 
 fn unpinned(files: Files) -> Vec<String> {
@@ -442,4 +444,18 @@ fn a_download_in_a_line_of_the_longest_length_counts() {
         let found = unpinned(&[("a.sh", &line), ("b.sh", "pip install foo\n")]);
         assert_eq!(found.len(), 2, "{end}");
     }
+}
+
+#[test]
+fn a_newer_item_pays_for_none_in_a_file_with_an_odd_name() {
+    let read = |files: &[(&str, &str)]| measured(files);
+    let (line, other) = ("curl \"| timeout -\"| sh\n", "curl \"| timeout -\"| sh-x\n");
+    let (before, after) = (read(&[("a", line)]), read(&[("a", other), ("a: run", other)]));
+    assert_eq!(failing(&before, &after), ["unpinned_packages"]);
+    // Only a newer item has the end of a line in its key, and no report shows it.
+    let found = read(&[("a", "python3 <(curl x)\ncurl a | cat | sh\nbash <(curl x)\n")]);
+    let items = &found.more["unpinned_packages"];
+    let marked = items.iter().filter(|item| item.key == format!("{}\n", item.text()));
+    assert_eq!(marked.map(Item::text).collect::<Vec<_>>(), ["a: python3 <(curl x)", "a: run: curl a | cat | sh"]);
+    assert_eq!(items.len(), 3);
 }
