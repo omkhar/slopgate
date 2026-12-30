@@ -7,7 +7,7 @@ use std::{
 
 use toml::{Table, Value};
 
-use crate::{Item, Kind, Tracked, budget::Budget, hash, piece::LIMIT, printable};
+use crate::{Item, Kind, LATER, Tracked, budget::Budget, hash, piece::LIMIT, printable};
 
 // The key can be quoted and can sit in a flow mapping. A container image is an action too.
 re!(
@@ -411,7 +411,7 @@ pub(crate) fn more(name: &str, lines: &[String]) -> BTreeSet<String> {
                 let bare = uncommented(line).replace(['"', '\'', '\\'], "");
                 for source in ANY_OPTION.captures_iter(&bare).map(|option| origin(&option[1])) {
                     if !found.contains(&format!("pip:index {source}")) {
-                        found.insert(format!("pip:other index {source}\n"));
+                        found.insert(format!("pip:other index {source}{LATER}"));
                     }
                 }
             }

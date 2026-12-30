@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use crate::{
-    CHECKOUT, GATE_ACTION, GITHUB, Item, Kind, Measured, SECURITY_SUPPRESSION, SKIP, SOURCE, SUPPRESSION, TODO,
+    CHECKOUT, GATE_ACTION, GITHUB, Item, Kind, LATER, Measured, SECURITY_SUPPRESSION, SKIP, SOURCE, SUPPRESSION, TODO,
     Tracked,
     budget::Budget,
     copies, hash, hollow, idle, is_code, lint_config, manifest,
@@ -429,7 +429,7 @@ fn dependencies(file: &Tracked, odd: Option<&[String]>) -> Vec<String> {
     // The image that an action itself runs in.
     let own = if ACTION_FILE.is_match(&file.name) { own_images(&file.lines) } else { Vec::new() };
     // A step can hold any text, but no end of a line, so none of them is the image of a job.
-    let images = images.chain(own).map(|image| image + "\n");
+    let images = images.chain(own).map(|image| image + LATER);
     found.chain(known.into_iter().flatten().map(|dep| printable(&dep))).chain(images).collect()
 }
 
@@ -489,9 +489,7 @@ impl Found {
         let lines = if odd.is_some() { Cow::Owned(split(&['\r'])) } else { Cow::Borrowed(&file.lines[..]) };
         if !late && file.kind != Kind::Test {
             for dep in dependencies(file, odd.as_deref()) {
-                // The end of a line marks a newer item, because an older one can hold any other text.
-                let end = if dep.ends_with('\n') { "\n" } else { "" };
-                let dep = dep.strip_suffix('\n').unwrap_or(&dep);
+                let (dep, end) = dep.split_at(dep.trim_end_matches('\n').len());
                 let name =
                     if dep.starts_with("action:") { String::new() } else { format!("{}: ", printable(&file.name)) };
                 let key = format!("{name}{}{end}", printable(dep));
@@ -607,7 +605,7 @@ impl Found {
             if known.contains(key.as_str()) && !key.contains(" from ") {
                 continue;
             }
-            let shown = key.strip_suffix('\n').map(str::to_owned);
+            let shown = key.ends_with('\n').then(|| key.trim_end_matches('\n').to_owned());
             self.add("dependencies", Item { key, shown, file: file.to_owned(), line: 0 })?;
         }
 

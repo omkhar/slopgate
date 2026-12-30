@@ -145,6 +145,10 @@ fn printable(text: &str) -> String {
     text.replace(char::is_control, " ")
 }
 
+/// The end of the key of an item that version 2.4.0 finds without it. An item that only a newer version finds ends in one end
+/// of a line. No other item has one in its key, so the text of none is the same.
+pub(crate) const LATER: &str = "\n\n";
+
 /// One thing that a metric counts. Two items are the same thing when their keys are equal and name the same file.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Item {
@@ -165,6 +169,11 @@ impl Item {
     /// The item of a file that should be read and is not.
     fn unread(file: &str) -> Self {
         Self::at(file, 0, "cannot be read")
+    }
+
+    /// The key that version 2.4.0 gives it, or nothing when that version does not find it.
+    fn before(&self) -> Option<&str> {
+        self.key.strip_suffix(LATER).or_else(|| Some(&*self.key).filter(|key| !key.ends_with('\n')))
     }
 
     /// The key and where the name of its file ends in it, so that no name of another file makes the same item.

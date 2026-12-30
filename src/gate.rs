@@ -2,7 +2,6 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
-use std::hash::Hash;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -44,25 +43,45 @@ pub struct Verdict {
     pub new: Vec<(&'static str, Item)>,
 }
 
-/// The items of `ours` that `theirs` does not have, counting copies.
-fn minus<'a>(ours: &'a [Item], theirs: &'a [Item]) -> Vec<&'a Item> {
-    minus_by(ours, theirs, Item::identity)
-}
-
-/// The same when two items are equal that have the same `of`.
-fn minus_by<'a, T: Eq + Hash>(ours: &'a [Item], theirs: &'a [Item], of: fn(&'a Item) -> T) -> Vec<&'a Item> {
-    let mut left: HashMap<T, usize> = HashMap::new();
+/// The items of `ours` that `theirs` does not have, counting copies. Two are equal when `same` says the same of both.
+fn minus<'a>(
+    ours: impl IntoIterator<Item = &'a Item>,
+    theirs: impl IntoIterator<Item = &'a Item>,
+    same: fn(&Item) -> (&str, usize),
+) -> Vec<&'a Item> {
+    let mut left: HashMap<(&str, usize), usize> = HashMap::new();
     for item in theirs {
-        *left.entry(of(item)).or_default() += 1;
+        *left.entry(same(item)).or_default() += 1;
     }
     let mut found = Vec::new();
     for item in ours {
-        match left.get_mut(&of(item)) {
+        match left.get_mut(&same(item)) {
             Some(count) if *count > 0 => *count -= 1,
             _ => found.push(item),
         }
     }
     found
+}
+
+/// The items of `head` that `base` does not have. When they `move`, what left one file pays once for the same text in another.
+fn came<'a>(base: &[&'a Item], head: &[&'a Item], moves: bool, same: fn(&Item) -> (&str, usize)) -> Vec<&'a Item> {
+    let new = minus(head.iter().copied(), base.iter().copied(), same);
+    if !moves {
+        return new;
+    }
+    let text: fn(&Item) -> (&str, usize) =
+        |item| (item.key.strip_prefix(&printable(&item.file)).unwrap_or(&item.key), 0);
+    minus(new, minus(base.iter().copied(), head.iter().copied(), same), text)
+}
+
+/// The items beside the floor that version 2.4.0 finds.
+fn before<'a>(side: &'a Measured, metric: &str) -> Vec<&'a Item> {
+    let items = side.more.get(metric).into_iter().flatten().filter(|item| item.before().is_some());
+    if metric != "dependencies" {
+        return items.collect();
+    }
+    let mut known: HashSet<&str> = side.of(metric).iter().map(|item| &*item.key).collect();
+    items.filter(|item| item.before().is_some_and(|key| known.insert(key) || key.contains(" from "))).collect()
 }
 
 /// The lines of the copies that the change made. Tests may repeat what they repeated before, and a line that the change
@@ -145,34 +164,28 @@ fn additions<'a>(base: &'a Measured, head: &'a Measured, metric: &str) -> (Vec<&
             new_copies(head, base).into_iter().map(|(file, line)| (head.copied_files[file].as_str(), line)).collect();
         return (of(head).iter().filter(|item| new.contains(&(item.file.as_str(), item.line))).collect(), Vec::new());
     }
-    let text = |item: &Item| item.key.strip_prefix(&printable(&item.file)).unwrap_or(&item.key).to_owned();
-    let mut left: HashMap<String, usize> = HashMap::new();
-    // An item that differs only in where the name of its file ends did not go, so it pays for nothing.
-    let went = minus_by(of(base), of(head), |item| &item.key);
-    for item in went.into_iter().filter(|_| MOVES.contains(&metric)) {
-        *left.entry(text(item)).or_default() += 1;
-    }
-    let plain = |side: &'a Measured| side.plain.get(metric).map_or(side.of(metric), Vec::as_slice);
-    let mut new = minus(of(head), of(base));
-    // What left one file pays once for the same text in another.
-    new.retain(|item| match left.get_mut(&text(item)) {
-        Some(count) if *count > 0 => {
-            *count -= 1;
-            false
-        }
-        _ => true,
-    });
+    // Two items of files with odd names can have the same key. Version 2.4.0 did not tell them apart, and what it stops stays
+    // stopped, so either comparison is enough.
+    let moves = MOVES.contains(&metric);
+    let all = |side: &'a Measured| of(side).iter().collect::<Vec<_>>();
+    let mut new = came(&all(base), &all(head), moves, Item::identity);
+    let old = came(&before(base, metric), &before(head, metric), moves, |item| (item.before().unwrap_or(&item.key), 0));
+    let known: HashSet<*const Item> = new.iter().map(|item| std::ptr::from_ref(*item)).collect();
+    new.extend(old.into_iter().filter(|item| !known.contains(&std::ptr::from_ref(*item))));
     if metric == "dependencies" {
         new.extend(moved(base, head));
     }
+    let plain = |side: &'a Measured| side.plain.get(metric).map_or(side.of(metric), Vec::as_slice);
     if plain(head).len() > plain(base).len() {
-        new.extend(minus(plain(head), plain(base)));
+        new.extend(minus(plain(head), plain(base), Item::identity));
     }
     // An item with a line is a job name, and one that goes hides nothing.
-    let gone = minus(of(base), of(head)).into_iter().filter(|item| item.line == 0);
+    let gone = minus(of(base), of(head), Item::identity).into_iter().filter(|item| item.line == 0);
     // Nobody can say what went from a base that was not read to its end, so each change of it counts.
     let unread = |side: &'a Measured| side.more.get("unmeasured_files").map_or(&[][..], Vec::as_slice);
-    let unread = minus(unread(base), unread(head)).into_iter().filter(|item| base.is_cut && item.file == CHECKOUT);
+    let unread = minus(unread(base), unread(head), Item::identity)
+        .into_iter()
+        .filter(|item| base.is_cut && item.file == CHECKOUT);
     (new, if metric == FROZEN { gone.chain(unread).collect() } else { Vec::new() })
 }
 
@@ -211,8 +224,8 @@ pub fn compare(base: &Measured, head: &Measured, allowed: &BTreeSet<String>, gat
     };
     for &metric in gated {
         let (before, after) = (base.of(metric), head.of(metric));
-        let added = minus(after, before);
-        let removed = if metric == FROZEN { minus(before, after) } else { Vec::new() };
+        let added = minus(after, before, Item::identity);
+        let removed = if metric == FROZEN { minus(before, after, Item::identity) } else { Vec::new() };
         let floor = after.len() > before.len() || (metric == FROZEN && !(added.is_empty() && removed.is_empty()));
         let (mut added, mut removed) = if floor { (added, removed) } else { (Vec::new(), Vec::new()) };
         // An item of both lists is shown once.

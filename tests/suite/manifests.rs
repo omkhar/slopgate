@@ -803,4 +803,17 @@ fn an_item_that_only_changes_its_file_name_pays_for_no_other() {
     let before = measured(&[("a.sh", &run("h/b.sh: curl h")), ("d.sh", &run("h"))]);
     let after = measured(&[(odd.0, &odd.1), ("c.sh", &long("h/b.sh: curl h"))]);
     assert_eq!(failing(&before, &after), ["unpinned_packages"]);
+    // One of two items with the same key goes, and it is not clear which of them pays.
+    let (same, two) = (("a.sh: curl z.sh", run("y")), ("x.sh: curl w.sh", run("z.sh: curl y")));
+    let read = |a: &str, x: &str| measured(&[("a.sh", a), ("x.sh", x), (same.0, &same.1), (two.0, &two.1)]);
+    let (before, after) = (read("make\n", &run("w.sh: curl z.sh: curl y")), read(&run("z.sh: curl y"), "make\n"));
+    assert_eq!(failing(&before, &after), ["unpinned_packages"]);
+}
+
+#[test]
+fn the_image_of_a_job_that_a_step_hid_counts() {
+    let flow = |step: &str| format!("on: push\njobs:\n  a:\n    container: x\n    steps:\n      - {step}\n");
+    let read = |step: &str| measured(&[(".github/workflows/a.yml", &flow(step))]);
+    let before = read("uses: docker://x\u{1}of\u{1}a\u{1}job");
+    assert_eq!(failing(&before, &read("run: make")), ["dependencies"]);
 }
