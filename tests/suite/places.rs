@@ -352,4 +352,14 @@ fn a_workflow_with_the_name_of_other_settings_is_a_workflow() {
             assert!(changed(&name, &flow(""), &flow(step)), "{name} {step}");
         }
     }
+    // In another folder of that name the settings are still settings.
+    for folder in ["a/workflows", "workflows"] {
+        for (name, line) in [
+            (".npmrc", "registry=https://b.io/"),
+            (".yarnrc.yml", "npmRegistryServer: https://b.io/"),
+            (".cargo/config.toml", "[source.a]\nregistry = \"https://b.io/i\""),
+        ] {
+            assert!(changed(&format!("{folder}/{name}"), "\n", &format!("{line}\n")), "{folder}/{name}");
+        }
+    }
 }

@@ -413,8 +413,8 @@ pub(crate) fn is_late(name: &str) -> bool {
 }
 
 /// Whether this holds the settings of cargo. Version 2.5.0 does not read it.
-pub(crate) fn is_cargo_setting(name: &str) -> bool {
-    [".cargo/config", ".cargo/config.toml"].iter().any(|end| name.ends_with(end)) && !is_workflow(name, "")
+fn is_cargo_setting(name: &str) -> bool {
+    [".cargo/config", ".cargo/config.toml"].iter().any(|end| name.ends_with(end))
 }
 
 /// Whether a `package.json` can be read. Another program may accept what does not parse here, so nothing is known of it.
@@ -563,14 +563,19 @@ pub(crate) fn more(name: &str, lines: &[String]) -> BTreeSet<String> {
         let (address, revision) = address.split_at(end);
         Some(format!("pip:{address}{}", climbing(revision).replacen('#', " #", 1)))
     };
+    // Any name can be the one of a workflow.
+    let flow = || if is_workflow(name, base) { unnamed(lines) } else { BTreeSet::new() };
     match base {
         "go.mod" | "go.work" => {
             [required, replaced].into_iter().flat_map(|read| go_mod(lines, go_words, read)).collect()
         }
         "package.json" | "pyproject.toml" | "Cargo.toml" => sources(base, &lines.join("\n")).unwrap_or_default(),
-        // A workflow can have any name.
-        ".npmrc" | ".yarnrc" | ".yarnrc.yml" if !is_workflow(name, base) => registries(lines),
-        "config" | "config.toml" if is_cargo_setting(name) => sources(base, &lines.join("\n")).unwrap_or_default(),
+        ".npmrc" | ".yarnrc" | ".yarnrc.yml" => &registries(lines) | &flow(),
+        "config" | "config.toml" if is_cargo_setting(name) => {
+            let found = sources(base, &lines.join("\n")).unwrap_or_default();
+            // Version 2.5.0 does not read these, so none pays for one of it in a file with another name.
+            found.into_iter().map(|dep| dep.trim_end_matches('\n').to_owned() + "\n").chain(flow()).collect()
+        }
         _ if name == DOCKERFILE => images(lines),
         _ if REQUIREMENTS_FILE.is_match(name) => {
             let option = |line: &String| Some(format!("pip:index {}", origin(&OPTION_ADDRESS.captures(line)?[1])));
@@ -588,8 +593,7 @@ pub(crate) fn more(name: &str, lines: &[String]) -> BTreeSet<String> {
             in_parts(lines, &mut found);
             found
         }
-        _ if is_workflow(name, base) => unnamed(lines),
-        _ => BTreeSet::new(),
+        _ => flow(),
     }
 }
 

@@ -297,24 +297,53 @@ fn an_expression_is_no_text_in_a_file_that_github_does_not_read() {
 
 #[test]
 fn the_notes_of_a_release_hold_no_download_to_a_file() {
-    let get = |indent: &str| format!("{indent}curl -o f https://b.io/x\n\n{indent}sh f\n");
-    let step = |keys: &str, text: &str| items(".github/workflows/a.yml", &format!("      - {keys}{text}"));
-    for keys in ["with:\n          body: |\n", "with:\n          'body': >-  # x\n", "name: a\n        body: |2\n"] {
-        assert_eq!(step(keys, &get("            ")), [""; 0], "{keys}");
+    let get = "            curl -o f https://b.io/x\n\n            sh f\n";
+    let step =
+        |keys: &str| items(".github/workflows/a.yml", &format!("on: push\njobs:\n  a:\n    steps:\n{keys}{get}"));
+    let with = "      - with:\n          body: |\n";
+    for keys in [
+        with.to_owned(),
+        "      - uses: a/b@v1  # c\n        with:\n          draft: true\n          'body': >-  # x\n".to_owned(),
+        format!(
+            "      - run: |\n          a\n           \"b\n# c\n      - with: {{a: b}}\n      - 'c'\n      - if: ${{{{ a }}}}\n{with}"
+        ),
+        format!(
+            "      - a: [b, 'c*', \"d]\" ]\n        b: \"c: d\"\n        'c': '|'\n        d: -x y\n      - 1:2\n      -\n        e\n{with}"
+        ),
+        "      - with:\n          body: |2\n".to_owned(),
+    ] {
+        assert_eq!(step(&keys), [""; 0], "{keys}");
     }
     for keys in [
-        "run: |\n",
-        "run: |\n          body: |\n",
-        "body: a\n        run: |\n",
-        "body: |\n          a\n        run: |\n",
-        "body: |\n        run: |\n",
-        "with:\n          body: |\n            a\n\n        run: |\n",
-        "with:\n          a-body: |\n",
+        "      - run: |\n",
+        "      - run: |\n          body: |\n",
+        "      - run: |\n         with:\n          body: |\n",
+        "      - body: a\n        run: |\n",
+        "      - body: |\n          a\n        run: |\n",
+        "      - with:\n          body: |\n            a\n\n        run: |\n",
+        "      - with:\n          a-body: |\n",
+        "      - env:\n          body: |\n",
+        "      - with:\n        env:\n          body: |\n",
+        "      - with:\n          a:\n           body: |\n",
+        // A text whose start is not plain.
+        "      - run: &a |\n         with:\n          body: |\n",
+        "      - run: !!str |\n         with:\n          body: |\n",
+        "      - run:\n         |\n         with:\n          body: |\n",
+        "      - run: \"a\n         with:\n          body: |\n",
+        "      - run: 'a\n         with:\n          body: |\n",
+        "      - run: a # b\\\n\n      - run: a: b \\\n        &b with:\n          body: |\n",
+        "      - \"run\": |\n         with:\n          body: |\n",
+        "      - ? run\n        : |\n         with:\n          body: |\n",
+        "      - a: ['b]\n        with:\n          body: |\n",
+        "      -\n        |\n         with:\n          body: |\n",
+        "      - a: b\n        --- |\n         with:\n          body: |\n",
+        "      - a: [\n        with:\n          body: |\n",
+        "      - run: |\n          a # \u{85}        with:\u{85}          body: |\n",
     ] {
-        assert_eq!(step(keys, &get("            ")), [RUNS], "{keys}");
+        assert_eq!(step(keys), [RUNS], "{keys}");
     }
-    assert_eq!(script(&format!("body: |\n{}", get("  "))), [RUNS]);
+    assert_eq!(script(&format!("with:\n  body: |\n{get}")), [RUNS]);
     // What a step made a program counts, also when the notes are the end of the file.
-    let made = "run: curl -o f https://b.io/x && chmod +x f\n      - with:\n          body: |\n            a\n";
-    assert_eq!(step(made, ""), [RUNS]);
+    let made = "      - run: curl -o f https://b.io/x && chmod +x f\n      - with:\n          body: |\n            a\n";
+    assert_eq!(items(".github/workflows/a.yml", made), [RUNS]);
 }

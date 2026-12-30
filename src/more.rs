@@ -438,7 +438,7 @@ struct Deps<'a> {
 fn dependencies(file: &Tracked, roles: Option<&BTreeSet<&str>>, odd: Option<&[String]>) -> Vec<String> {
     let texts = || std::iter::once(&file.lines[..]).chain(odd);
     // No item of such a file pays for one of an older version in a file with another name.
-    let is_new = manifest::is_late(&file.name) || manifest::is_cargo_setting(&file.name);
+    let is_new = manifest::is_late(&file.name);
     let found = texts().flat_map(|lines| manifest::more(&file.name, lines));
     let found = found.map(move |dep| if is_new { dep.trim_end_matches('\n').to_owned() + "\n" } else { dep });
     // The floor has those of the text as it is.

@@ -65,8 +65,18 @@ pattern!(
 );
 pattern!(RUNS, r"^(?:pipx|uv\s+tool)\s+run\s");
 pattern!(NAME, r"^@?[A-Za-z][\w./-]*(?:\[[\w,-]+\])?(?:[<>~!]=?[\w.,<>=*]*)?$");
-// A key whose text is in the next lines.
-pattern!(BLOCK, r#"^\s*(?:-\s+)*["']?([\w-]+)["']?\s*:\s+[|>][-+\d]*\s*(?:#.*)?$"#);
+// A line of YAML that is whole: a key, an entry of a list or both, with a value that ends in the line. The second group
+// starts a text in the next lines.
+pattern!(
+    PLAIN,
+    r#"(?x)^\ *(?:-\ +)*(?:
+        ("[\w.-]+"|'[\w.-]+'|[\w./-]+)\ *:(?:\ +(?:
+            ([|>][-+\d]*) | "[^"\\]*" | '[^']*' | \[(?:[^\[\]{}"'\#]|"[^"\\]*"|'[^']*')*\] | \{(?:[^\[\]{}"'\#]|"[^"\\]*"|'[^']*')*\} | [^\s"'\[\]{}|>&*!%@`?,\#-][^\#]* | -[^\s\#][^\#]*
+        ))?
+        | "[^"\\]*" | '[^']*' | [^\s"'\[\]{}|>&*!%@`?,:\#-](?:[^:\#]|:[^\s\#])*
+        | - | ---
+    )\ *(?:\#.*)?$"#
+);
 // A package from an address without a digit, so without a commit and a version.
 pattern!(ADDRESS, r"^(?:git\+(?:https?|ssh)://[^/]+/[^@$]*(?:@[^\d$]*)?|https?://[^$\d]*\.(?:whl|zip|tar\.gz))$");
 // Options that take the next word, and options that say where the version comes from.
@@ -261,23 +271,41 @@ fn on_line(line: &str, shell: bool, posix: bool) -> Vec<String> {
     found
 }
 
-/// The text of several lines that YAML gives to one key: the column of the key, and whether it is the text of a release.
+/// Where the lines of a workflow are in its keys.
 #[derive(Default)]
-struct Block(Option<(usize, bool)>);
+struct Block {
+    /// The keys above the line, each with its column.
+    keys: Vec<(usize, String)>,
+    /// Whether the last key has a text of several lines, and whether that is the text of a release.
+    text: Option<bool>,
+    /// Whether a line before was not plain. What follows it can be in a text that only looks like keys.
+    is_lost: bool,
+}
 
 impl Block {
     /// Whether the line is in the text of a release.
     fn is_notes(&mut self, line: &str) -> bool {
-        let text = line.trim_start();
-        if text.is_empty() {
-            return self.0.is_some_and(|(_, notes)| notes);
+        let column = line.len() - line.trim_start().len();
+        let is_empty = column == line.len();
+        if self.is_lost || is_empty || (self.text.is_some() && self.keys.last().is_some_and(|key| column > key.0)) {
+            return !self.is_lost && self.text == Some(true);
         }
-        // A line in the text can look like a key, so only the first key counts.
-        if self.0.is_none_or(|(key, _)| line.len() - text.len() <= key) {
-            self.0 = BLOCK.captures(line).and_then(|hit| hit.get(1)).map(|key| (key.start(), key.as_str() == "body"));
+        self.text = None;
+        if line.trim_start().starts_with('#') {
             return false;
         }
-        self.0.is_some_and(|(_, notes)| notes)
+        let Some(hit) = PLAIN.captures(line) else {
+            self.is_lost = true;
+            return false;
+        };
+        if let Some(key) = hit.get(1) {
+            self.keys.retain(|above| above.0 < key.start());
+            let above = self.keys.last().is_some_and(|above| above.1 == "with");
+            let name = key.as_str().trim_matches(['"', '\'']);
+            self.text = hit.get(2).map(|_| above && name == "body");
+            self.keys.push((key.start(), name.to_owned()));
+        }
+        false
     }
 }
 
@@ -341,7 +369,9 @@ pub(crate) fn find(file: &Tracked, long: &mut Vec<(usize, u64)>) -> Vec<(usize, 
     for (number, line) in lines.chain([(file.lines.len(), "")]) {
         // Such a command has its own text, so that it does not pay for a plain one.
         let end = if number == file.lines.len() { " \\" } else { "" };
-        let is_notes = yaml && end.is_empty() && block.is_notes(line);
+        let is_odd = file.lines.get(number).is_none_or(|line| line.contains(LINE_ENDS));
+        block.is_lost = block.is_lost || is_odd;
+        let is_notes = yaml && block.is_notes(line);
         if joined.is_empty() {
             start = number;
             if texts.holds(number, line) {
