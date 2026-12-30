@@ -304,10 +304,20 @@ fn an_interpreter_that_reads_a_download_counts() {
         "bash -ec \"wc -l\"",
         "/bin/sh -e -c 'tar xz -C /opt' && make",
         "sh -c 'gpg --dearmor > /etc/a.gpg'; make || true",
+        "sh -c 'gunzip | tar xf - -C /opt --strip-components=1'",
+        "sh -c 'mkdir -p /etc/d && cat > /etc/d/k; chmod 644 /etc/d/k'",
+        "sh -c \"cat > $D/a.list\"",
+        "sh -c 'cat > \"/etc/k\"'",
+        "bash -e -o pipefail -c 'jq -r .x'",
+        "sh -c 'cp /dev/stdin . && make'",
+        "sh -c 'cat > /etc/k' # the key",
+        "sh -c 'cat > /etc/k' > /dev/null 2>&1",
+        "sh -c 'cat > /etc/k' 2>/dev/null || echo no | cat",
+        "sh -c 'cat > /etc/k'&",
+        "sh -c 'cat > /etc/k')",
     ] {
         for line in own(text) {
-            let asks = !script(&format!("curl {line}")).is_empty();
-            assert_eq!(asks, text.contains(" --"), "{line}");
+            assert_eq!(script(&format!("curl {line}")), [""; 0], "{line}");
         }
     }
     for text in [
@@ -319,7 +329,14 @@ fn an_interpreter_that_reads_a_download_counts() {
         "sh -c 'cat - | sh'",
         "sh -c 'cat -; . /dev/stdin'",
         "sh -c \"$(cat -)\"",
-        "sh -c \"cat $A\"",
+        "sh -c 'cat'$A",
+        "sh -c 's\\h'",
+        "sh -c 'cat > a; . a'",
+        "sh -c 'cat > a; ../a'",
+        "sh -c 'php'",
+        "sh -c 'rbash'",
+        "sh -c 'cat <<< x'",
+        "sh -c 'sort --compress-program=a'",
         "sh -c 'cat `x`'",
         "sh -c 'tar x --to-command=a'",
         "sh -c 'tar x\t--to-command=a'",

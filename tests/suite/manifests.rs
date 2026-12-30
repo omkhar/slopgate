@@ -432,6 +432,7 @@ fn another_source_of_a_known_package_counts() {
         ("requirements.txt", pip("b==1"), pip("b== \\\n  ${A}")),
         ("requirements.txt", pip("b==1"), pip("b == \\\n  \\\n  ${A}")),
         ("requirements.txt", pip("b"), pip("--no-binary ${A}\n--only-binary=${B}\nb")),
+        ("requirements.txt", pip("b"), pip("--use-feature=${A}\nb --global-option=\"${B}\" --install-option=\"${C}\"")),
         ("requirements.txt", pip(""), pip("# -i ${A}\n  # -i https:\\\n//b.io/a")),
         ("requirements.txt", pip("-i https://${A}@b.io/a"), pip("--index-url https://${A}@b.io/a # ${B}")),
     ] {

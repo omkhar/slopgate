@@ -26,10 +26,13 @@ pattern!(
     MORE_RUNS,
     r#"^\s*((?:[({]\s*)?(?:sudo\s+(?:-u\s+\w+\s+|-[^\s|;&]+\s+)*|(?:[\w./]*/)?env\s+|command\s+(?:-p\s+)*|(?:timeout|nice|nohup|exec)\s+(?:(?:-[^\s|;&]+|[\d.]+\w*)\s+)*|\w+=[^\s|;&"']*\s+)*["']?(?:[\w./]*/)?(?:(?:ba|z|da|k)?sh(?:$|[\s;&|)<>#"'`\\$])|(?:python[\d.]*|perl|node|ruby|php)(?:\s+-[BEISbdisuvw]+)*(?:\s+["']?(?:-|/dev/stdin)(?:(["'])|\s|$)|\s*(?:$|[;&|)>#"'`]|\d>))))"#
 );
-// A shell with a script of its own, one command that only writes or counts what it reads. Then nothing reads its output.
+// A shell with a script of its own in quotes, for which the download is only data.
+pattern!(OWN_SCRIPT, r#"^(?:\s+-[a-z]+(?:\s+pipefail)?)*?\s+-[a-z]*c\s+(?:'[^']*'|"[^"]*")(?:$|[\s;&|)}>])"#);
+// What can run the download again, in that script or after it: a program that runs code, another script or an option that
+// starts a program. A text that the shell makes first can be each of them, and so can a script that is a variable.
 pattern!(
-    OWN_SCRIPT,
-    r#"^(?:\s+-[a-z]+)*?\s+-[a-z]*c\s+["']\s*((?:cat|tee|wc|gpg|tar|grep|head|tail|sort)\s[^"'|;&`$\\()]*)["']\s*(?:$|(?:;|&&|\|\|)[^|]*$)"#
+    RUNS_AGAIN,
+    r#"(?:\b|_)(?:r?ba|z|da|mk|k|a|c|tc|fi|s)?sh\b|\b(?:eval|source|exec|xargs|parallel|su|at|batch|env|python[\d.]*|node|perl|ruby|php|lua|awk)\b|[\\`]|[$<>]\(|\(\(|<<<|-\w*c\s+"\s*\$|[\s;&|"'(]\.{1,2}/|[;&|"'(]\s*\.\s|\btar\b(?:\s+\w*[IF]|.*\s-(?:\w*[IF]|-(?:to|us|ch|rs|ne|in)))|\s--co"#
 );
 // The same, where the shell takes the download as its script.
 pattern!(
@@ -132,14 +135,11 @@ fn is_plain(download: &str) -> bool {
     DOWNLOAD.find(download).is_some_and(|known| known.len() == download.len())
 }
 
-// An option that makes one of these programs start another one.
-pattern!(STARTS, r"\s--|^tar\b(?:\s+\w*|.*\s-\w*)[IF]");
-
-/// Whether the shell at the start of `text` runs a harmless script of its own, for which the download is only data.
+/// Whether the shell at the start of `text` runs a script of its own that does not run the download.
 fn has_own_script(shell: &regex::Captures, text: &str) -> bool {
     // The pattern of a shell takes the sign after its name too.
     let rest = &text[text[..shell[0].len()].trim_end().len()..];
-    OWN_SCRIPT.captures(rest).is_some_and(|hit| !MAY_RUN.is_match(&hit[1]) && !STARTS.is_match(&hit[1]))
+    OWN_SCRIPT.is_match(rest) && !RUNS_AGAIN.is_match(rest)
 }
 
 /// The item of a download and of the program at the start of `text` that runs it. One that only the newer patterns read has a

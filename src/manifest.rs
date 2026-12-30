@@ -364,11 +364,12 @@ fn in_parts(lines: &[String], found: &mut BTreeSet<String>) {
             let bare = word.replace(['"', '\'', '\\'], "");
             let scheme = bare.split("://").next().unwrap_or_default();
             let is_split = scheme.len() < bare.len() && (word.contains('\\') || last.ends_with('\\'));
-            // A variable can also be a version, a part of a marker, a hash or the name of another list.
+            // A variable can also be a version, a part of a marker, a hash, the name of another list or of a feature.
             let is_held = scheme.split_once("${").is_some_and(|(head, _)| {
                 let option = if head.starts_with('-') { head } else { &before };
-                let is_plain =
-                    ["-r", "-c", "--r", "--c", "--h", "--no-b", "--o"].iter().any(|name| option.starts_with(name));
+                let is_plain = ["-r", "-c", "--r", "--c", "--h", "--no-b", "--o", "--u", "--g", "--ins"]
+                    .iter()
+                    .any(|name| option.starts_with(name));
                 // The extras of a folder: they are no address.
                 let is_extra = (option == "-e" || option.starts_with("--ed")) && head.rfind('[') > head.rfind(']');
                 let is_whole = head.is_empty() && (before.is_empty() || before.ends_with('@'));
