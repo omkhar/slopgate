@@ -12,6 +12,16 @@ pattern!(
 pattern!(BEFORE, r"^(?:-.*|run:|RUN|if|then|else|do|!|\{|\w+=.*|sudo|env|timeout|nice|nohup|exec|command|\d.*)$");
 pattern!(TAKES_NEXT, r"^-(?:[ugpChTUrt]|-(?:user|group|host|prompt|chdir|unset))$");
 pattern!(READS, r"^(?:[\w./]*/)?(?:(?:ba|z|da|k)?sh|python[\d.]*|perl|node|ruby|php)$");
+// A file that is no program by its name. One with the mode of a program counts nevertheless.
+pattern!(
+    DATA,
+    r"(?i)\.(?:json[lc]?|geojson|ya?ml|toml|ini|cfg|conf|csv|tsv|xml|txt|md|html?|pem|crt|cer|key|gpg|asc|sig|zip|gz|tgz|xz|txz|bz2|tbz2?|zst|tar|whl|deb|rpm|sql|db|sqlite3?|parquet|pdf|png|jpe?g|gif|svg|ico|woff2?|ttf)$"
+);
+// What runs the words in the bracket after it. After another name or `=` they are the values of a function or a list.
+pattern!(
+    CALLS,
+    r"(?:^|[^\w=])$|(?:^|\W)(?:if|elif|while|until|then|else|do|time|system|popen|exec\w*|spawn\w*|run|call|check_\w+)$"
+);
 // What a download can go through and still be a script.
 pattern!(FILTER, r"^(?:tee|cat|sed|tr|base64|gunzip|gzip|zcat|unxz|xz|bunzip2|bzip2|zstd)$");
 pattern!(SAVES, r"^(--output(?:-document)?(?:=|$)|-[a-zA-Z]*[oO]|>>?)(.*)$");
@@ -25,16 +35,28 @@ pattern!(
     r"(?i)(?:^|[\s(])[\w/.-]*(?:(?:sha\d*|md5|b[23])sum|hash_file|verif|ch?e?c?ksum|minisign|gpgv|dgst|openssl\s+sha\d|(?:check|validate)_?(?:\w*_)?(?:sha|hash|sig))"
 );
 
-/// Each command from its program on, as words without their quotes, and whether it reads what the one before it writes.
-fn commands(line: &str) -> Vec<(bool, Vec<String>)> {
-    let (mut found, mut value, mut last) = (vec![(false, Vec::new())], false, "");
-    for word in WORD.find_iter(line).map(|word| word.as_str()).take_while(|word| !word.starts_with('#')) {
-        let (_, words) = found.last_mut().expect("one is there");
+/// The words of a command from its program on, without their quotes.
+#[derive(Default)]
+struct Command {
+    words: Vec<String>,
+    /// Whether it reads what the one before it writes.
+    piped: bool,
+    /// Whether the words are the values of a function or a list.
+    given: bool,
+}
+
+/// Each command of a line.
+fn commands(line: &str) -> Vec<Command> {
+    let (mut found, mut value, mut last) = (vec![Command::default()], false, "");
+    for hit in WORD.find_iter(line).take_while(|word| !word.as_str().starts_with('#')) {
+        let word = hit.as_str();
+        let Command { words, .. } = found.last_mut().expect("one is there");
         // After it, `-p` takes no word, and the others only say where the program is.
         let after = std::mem::replace(&mut last, word) == "command";
         let looks = after && matches!(word, "-v" | "-V");
         if word.starts_with(['|', '&', ';', '(', ')', '`']) && !word.starts_with("&>") || word == ">(" {
-            found.push((matches!(word, "|" | "|&" | ">("), Vec::new()));
+            let given = word == "(" && !CALLS.is_match(&line[..hit.start()]);
+            found.push(Command { piped: matches!(word, "|" | "|&" | ">("), given, ..Command::default() });
         } else if words.is_empty() && !looks && !VERIFIES.is_match(word) && (value || BEFORE.is_match(word)) {
             value = !after && TAKES_NEXT.is_match(word);
         } else {
@@ -48,7 +70,11 @@ fn commands(line: &str) -> Vec<(bool, Vec<String>)> {
 fn script<'a>(path: &'a str, rest: &'a [String]) -> Option<&'a str> {
     let mut rest = rest.iter().map(String::as_str);
     if !READS.is_match(path) {
-        return if matches!(path, "source" | ".") { rest.next() } else { Some(path).filter(|path| path.contains('/')) };
+        return if matches!(path, "source" | ".") {
+            rest.next()
+        } else {
+            Some(path).filter(|path| path.contains('/') && !DATA.is_match(path))
+        };
     }
     // The letters of the options before a text that runs, before what the input is, and before a value.
     let (text, input, value) = if path.ends_with("sh") { ("c", "s", "oO") } else { ("cemnpr", "", "WX") };
@@ -99,9 +125,9 @@ pub(crate) fn read(files: &mut Files, number: usize, line: &str, known: &[String
         files.clear();
     }
     let (commands, mut input) = (commands(line), None::<&str>);
-    for (piped, words) in &commands {
+    for Command { words, piped, given } in &commands {
         let [path, rest @ ..] = &words[..] else { continue };
-        let script = script(path, rest);
+        let script = script(path, rest).filter(|_| !given);
         let new = input.filter(|from| *piped && script == Some("-") && !known.iter().any(|known| known.contains(from)));
         found.extend(new.map(|from| runs(number, from)));
         input = input.filter(|_| *piped && FILTER.is_match(path));

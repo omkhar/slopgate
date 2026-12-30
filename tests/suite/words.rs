@@ -347,3 +347,37 @@ fn the_notes_of_a_release_hold_no_download_to_a_file() {
     let made = "      - run: curl -o f https://b.io/x && chmod +x f\n      - with:\n          body: |\n            a\n";
     assert_eq!(items(".github/workflows/a.yml", made), [RUNS]);
 }
+
+#[test]
+fn a_download_that_is_only_opened_does_not_count() {
+    let get = |file: &str| format!("curl -o {file} https://b.io/x\n");
+    for (file, line) in [
+        ("/tmp/r", "print(json.load(open(\"/tmp/r\")))"),
+        ("/tmp/r", "with open('/tmp/r', 'rb') as f:"),
+        ("a/r", "args=(a/r --b)"),
+        ("a/r", "files+=(a/r)"),
+        ("a/r.json", "  a/r.json"),
+        ("a/r.json", "  - a/r.json"),
+        ("a/r.JSON", "a/r.JSON)"),
+        ("a/r.tar.gz", "\"a/r.tar.gz\""),
+    ] {
+        assert_eq!(script(&(get(file) + line)), [""; 0], "{line}");
+    }
+    for (file, line) in [
+        ("a/r", "a/r"),
+        ("a/r", "(a/r)"),
+        ("a/r", "b && (a/r)"),
+        ("a/r", "if (a/r); then b; fi"),
+        ("a/r", "if(a/r); then b; fi"),
+        ("a/r", "f() { a/r; }"),
+        ("a/r", "f() (a/r)"),
+        ("a/r", "os.system('a/r')"),
+        ("a/r", "b=$(c); (a/r)"),
+        ("a/r.json", "sh a/r.json"),
+        ("a/r.json", "chmod +x a/r.json"),
+        ("a/r.jsonx", "a/r.jsonx"),
+    ] {
+        assert_eq!(script(&(get(file) + line)), [RUNS], "{line}");
+    }
+    assert_eq!(script("get=(curl -o f https://b.io/x)\n\"${get[@]}\"\nsh f"), [RUNS]);
+}
