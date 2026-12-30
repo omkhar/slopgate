@@ -143,9 +143,11 @@ pub(crate) fn read(files: &mut Files, number: usize, line: &str, known: &[String
         if let Some(from) = input.filter(|from| path == "tee" && is_loose(from)) {
             files.extend(rest.iter().map(|file| (bare(file).to_owned(), (number, from.to_owned(), false, false))));
         }
-        let sets = matches!(&path[..], "chmod" | "install");
-        let made = sets && rest.iter().any(|word| MODE.is_match(word));
-        if made || sets && rest.iter().any(|word| ANY_MODE.is_match(word)) {
+        let sets = |word: &str| matches!(word, "chmod" | "install");
+        let made = sets(path) && rest.iter().any(|word| MODE.is_match(word));
+        // Another program can start it, such as `find`.
+        let starts = words.iter().any(|word| word.rsplit('/').next().is_some_and(sets));
+        if starts && rest.iter().any(|word| MODE.is_match(word) || ANY_MODE.is_match(word)) {
             files.values_mut().for_each(|file| file.3 = true);
         }
         for word in rest.iter().filter(|_| made) {

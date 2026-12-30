@@ -445,7 +445,6 @@ pub(crate) fn find(file: &Tracked, long: &mut Vec<(usize, u64)>) -> Vec<(usize, 
             let mut here: Vec<(usize, String)> = Vec::new();
             for text in [Some(&*read), apart].into_iter().flatten() {
                 let count = here.len();
-                // The line ends of the second text can make it longer than a pattern takes.
                 for line in text.split('\n') {
                     let line = EXPRESSION.replace_all(line, "$$0");
                     let more = words::read(&mut files, start + 1, &line, &texts_here);

@@ -389,6 +389,10 @@ fn a_download_that_is_only_opened_does_not_count() {
         ("a/r.db", "chmod a=rx a/r.db; a/r.db"),
         ("a/r.db", "chmod u+x,g+x a/r.db; a/r.db"),
         ("a/r.db", "chmod -R +x .; a/r.db"),
+        ("a/r.db", "find . -name '*.db' -exec chmod +x {} \\;\na/r.db"),
+        ("a/r.db", "find . -type f -exec chmod 755 {} +\na/r.db"),
+        ("a/r.db", "ls a/*.db | xargs chmod +x; a/r.db"),
+        ("a/r.db", "/bin/chmod +x a/r.db; a/r.db"),
         ("a/r.db", "chmod +x a/*.db; a/r.db"),
         ("a/r.db", "(cd a && chmod +x r.db); a/r.db"),
     ] {
