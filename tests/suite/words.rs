@@ -93,9 +93,18 @@ fn a_download_that_somebody_looks_at_or_with_a_version_asks_nothing() {
     assert_eq!(script("curl -o f https://b.io/x\nsh f\nsha256sum -c g"), [RUNS]);
     assert_eq!(script("sha256sum -c g\ncurl -o f https://b.io/x\nsh f"), [RUNS]);
     // The same in one command, in its order.
-    for check in
-        ["echo 'ab  f' | sha256sum -c -", "gpg --batch --verify f.asc f", "openssl sha256 f", "/usr/bin/openssl sha1 f"]
-    {
+    for check in [
+        "echo 'ab  f' | sha256sum -c -",
+        "gpg --batch --verify f.asc f",
+        "openssl sha256 f",
+        "/usr/bin/openssl sha1 f",
+        "a=\"$(sha256sum f | cut -d' ' -f1)\" && [ \"$a\" = b ]",
+        "php -r \"if (hash_file('sha384', 'f') !== trim(file_get_contents('g'))) { exit(1); }\"",
+        "b3sum --check f.sum",
+        "check_file_hash f",
+        "checkSha256 f",
+        "validate_signature f",
+    ] {
         assert_eq!(script(&format!("curl -o f https://b.io/x && {check} && sh f")), [""; 0], "{check}");
         let step = format!("FROM a:1\nRUN curl -o f https://b.io/x \\\n  && {check} \\\n  && sh f\n");
         assert_eq!(items("Dockerfile", &step), [""; 0], "{check}");
@@ -284,4 +293,28 @@ fn an_expression_is_no_text_in_a_file_that_github_does_not_read() {
     assert_eq!(script(line), [""; 0]);
     assert_eq!(items("Dockerfile", &format!("FROM a:1\nRUN {line}\n")), [""; 0]);
     assert_eq!(items(".github/workflows/a.yml", &format!("      - run: {line}\n")), ["foo in a text"]);
+}
+
+#[test]
+fn the_notes_of_a_release_hold_no_download_to_a_file() {
+    let get = |indent: &str| format!("{indent}curl -o f https://b.io/x\n\n{indent}sh f\n");
+    let step = |keys: &str, text: &str| items(".github/workflows/a.yml", &format!("      - {keys}{text}"));
+    for keys in ["with:\n          body: |\n", "with:\n          'body': >-  # x\n", "name: a\n        body: |2\n"] {
+        assert_eq!(step(keys, &get("            ")), [""; 0], "{keys}");
+    }
+    for keys in [
+        "run: |\n",
+        "run: |\n          body: |\n",
+        "body: a\n        run: |\n",
+        "body: |\n          a\n        run: |\n",
+        "body: |\n        run: |\n",
+        "with:\n          body: |\n            a\n\n        run: |\n",
+        "with:\n          a-body: |\n",
+    ] {
+        assert_eq!(step(keys, &get("            ")), [RUNS], "{keys}");
+    }
+    assert_eq!(script(&format!("body: |\n{}", get("  "))), [RUNS]);
+    // What a step made a program counts, also when the notes are the end of the file.
+    let made = "run: curl -o f https://b.io/x && chmod +x f\n      - with:\n          body: |\n            a\n";
+    assert_eq!(step(made, ""), [RUNS]);
 }

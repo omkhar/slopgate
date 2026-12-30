@@ -65,6 +65,8 @@ pattern!(
 );
 pattern!(RUNS, r"^(?:pipx|uv\s+tool)\s+run\s");
 pattern!(NAME, r"^@?[A-Za-z][\w./-]*(?:\[[\w,-]+\])?(?:[<>~!]=?[\w.,<>=*]*)?$");
+// A key whose text is in the next lines.
+pattern!(BLOCK, r#"^\s*(?:-\s+)*["']?([\w-]+)["']?\s*:\s+[|>][-+\d]*\s*(?:#.*)?$"#);
 // A package from an address without a digit, so without a commit and a version.
 pattern!(ADDRESS, r"^(?:git\+(?:https?|ssh)://[^/]+/[^@$]*(?:@[^\d$]*)?|https?://[^$\d]*\.(?:whl|zip|tar\.gz))$");
 // Options that take the next word, and options that say where the version comes from.
@@ -259,6 +261,26 @@ fn on_line(line: &str, shell: bool, posix: bool) -> Vec<String> {
     found
 }
 
+/// The text of several lines that YAML gives to one key: the column of the key, and whether it is the text of a release.
+#[derive(Default)]
+struct Block(Option<(usize, bool)>);
+
+impl Block {
+    /// Whether the line is in the text of a release.
+    fn is_notes(&mut self, line: &str) -> bool {
+        let text = line.trim_start();
+        if text.is_empty() {
+            return self.0.is_some_and(|(_, notes)| notes);
+        }
+        // A line in the text can look like a key, so only the first key counts.
+        if self.0.is_none_or(|(key, _)| line.len() - text.len() <= key) {
+            self.0 = BLOCK.captures(line).and_then(|hit| hit.get(1)).map(|key| (key.start(), key.as_str() == "body"));
+            return false;
+        }
+        self.0.is_some_and(|(_, notes)| notes)
+    }
+}
+
 /// The unpinned packages in the text that YAML and GitHub make of a line, without those that `known` has.
 fn in_text(line: &str, known: &[String]) -> Vec<String> {
     if known.len() > MANY {
@@ -312,13 +334,14 @@ pub(crate) fn find(file: &Tracked, long: &mut Vec<(usize, u64)>) -> Vec<(usize, 
     let mut texts = Texts { unsure: !shell || file.suffix == ".json", ..Texts::default() };
     // A download that ends in a pipe, and its line.
     let mut open: Option<(usize, String)> = None;
-    let mut files = words::Files::new();
+    let (mut files, mut block) = (words::Files::new(), Block::default());
     let lines = file.lines.iter().enumerate();
     let lines = lines.flat_map(|(number, line)| line.split(LINE_ENDS).map(move |line| (number, line)));
     // The empty line ends a command that would go on after the last one.
     for (number, line) in lines.chain([(file.lines.len(), "")]) {
         // Such a command has its own text, so that it does not pay for a plain one.
         let end = if number == file.lines.len() { " \\" } else { "" };
+        let is_notes = yaml && end.is_empty() && block.is_notes(line);
         if joined.is_empty() {
             start = number;
             if texts.holds(number, line) {
@@ -356,7 +379,7 @@ pub(crate) fn find(file: &Tracked, long: &mut Vec<(usize, u64)>) -> Vec<(usize, 
             in_texts.extend(texts_here.iter().map(|package| (start + 1, format!("{package}{end}"))));
         }
         let idle = file.name.contains("ISSUE_") || files.is_empty() && !read.contains("curl") && !read.contains("wget");
-        if shell && !idle && (number == file.lines.len() || !read.is_empty()) {
+        if shell && !idle && !is_notes && (number == file.lines.len() || !read.is_empty()) {
             let read = if yaml { in_yaml(read) } else { read.into() };
             texts_here.extend_from_slice(&known);
             for line in EXPRESSION.replace_all(&read, "$$0").split('\n') {

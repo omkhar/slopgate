@@ -22,7 +22,7 @@ pattern!(NEWEST, r"^[^$]*$|\blatest\b|/(?:main|master|HEAD|stable)/|\$\((?:curl|
 // Somebody looks at a download before it runs.
 pattern!(
     VERIFIES,
-    r"(?i)(?:^|[\s(])[\w/.-]*(?:(?:sha\d*|md5|b2)sum|verif|ch?e?c?ksum|minisign|gpgv|dgst|openssl\s+sha\d|check_\w*(?:sha|hash))"
+    r"(?i)(?:^|[\s(])[\w/.-]*(?:(?:sha\d*|md5|b[23])sum|hash_file|verif|ch?e?c?ksum|minisign|gpgv|dgst|openssl\s+sha\d|(?:check|validate)_?(?:\w*_)?(?:sha|hash|sig))"
 );
 
 /// Each command from its program on, as words without their quotes, and whether it reads what the one before it writes.
@@ -35,7 +35,7 @@ fn commands(line: &str) -> Vec<(bool, Vec<String>)> {
         let looks = after && matches!(word, "-v" | "-V");
         if word.starts_with(['|', '&', ';', '(', ')', '`']) && !word.starts_with("&>") || word == ">(" {
             found.push((matches!(word, "|" | "|&" | ">("), Vec::new()));
-        } else if words.is_empty() && !looks && (value || BEFORE.is_match(word)) {
+        } else if words.is_empty() && !looks && !VERIFIES.is_match(word) && (value || BEFORE.is_match(word)) {
             value = !after && TAKES_NEXT.is_match(word);
         } else {
             words.push(word.replace(['"', '\''], ""));
