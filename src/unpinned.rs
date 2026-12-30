@@ -11,10 +11,10 @@ pattern!(BRANCH, r"(?:\bgo\s+(?:install|run|get)\s.*?|^\s*(?:-\s*)?uses:\s*)([\w
 pattern!(PIPED, r"\b(?:curl|wget)\s[^|;&]*\|\s*(?:sudo\s+(?:-\w+\s+)*)?(?:/bin/|env\s+)?(?:ba|z|da)?sh\b");
 // The two halves of it, for a line end between them and for other programs. An interpreter runs what it reads when its
 // command ends there, or names a dash as the program.
-pattern!(DOWNLOAD, r"(?-u:\b)(?:curl|wget)\s[^|;&]*\|");
+pattern!(DOWNLOAD, r"(?-u:\b)(?:curl|wget)\s(?:[^|;&]|>&|&>)*\|&?(?:\s*tee\s[^|;&]*\|)*");
 pattern!(
     RUNS_INPUT,
-    r#"^\s*((?:sudo\s+(?:-\w+\s+)*)?(?:(?:[\w./]*/)?env\s+)?(?:[\w./]*/)?(?:(?:ba|z|da)?sh(?-u:\b)|(?:python[\d.]*|perl|node|ruby)(?:\s+-[BEISbdisuvw]+)*(?:\s+(?:-|/dev/stdin)(?:\s|$)|\s*(?:$|[;&|)>#"'`]|\d>))))"#
+    r#"^\s*((?:sudo\s+(?:-u\s+\w+\s+|-\w+\s+)*)?(?:(?:[\w./]*/)?env\s+)?(?:timeout\s+(?:(?:-\S+|[\d.]+\w*)\s+)+)?(?:\w+=[^\s|;&"']*\s+)*(?:[\w./]*/)?(?:(?:ba|z|da|k)?sh(?-u:\b)|(?:python[\d.]*|perl|node|ruby|php)(?:\s+-[BEISbdisuvw]+)*(?:\s+["']?(?:-|/dev/stdin)(?:(["'])|\s|$)|\s*(?:$|[;&|)>#"'`]|\d>))))"#
 );
 // The same, where the shell takes the download as its script.
 pattern!(
@@ -110,15 +110,17 @@ fn too_long(command: &str) -> String {
 
 /// The program at the start of a text that runs what it reads.
 fn reader(text: &str) -> Option<&str> {
-    let ends = |c: char| c.is_whitespace() || ";&|)>#\"'`".contains(c);
-    Some(RUNS_INPUT.captures(text)?.get(1)?.as_str().trim_end_matches(ends))
+    let hit = RUNS_INPUT.captures(text)?;
+    // A dash with a quote keeps it, so that it does not pay for a plain one.
+    let ends = |c: char| hit.get(2).is_none() && (c.is_whitespace() || ";&|)>#\"'`".contains(c));
+    Some(hit.get(1)?.as_str().trim_end_matches(ends))
 }
 
 /// The downloads that a program gets which `PIPED` does not know. So the text of one never is the text of another item.
 fn piped(line: &str) -> impl Iterator<Item = String> {
     let texts =
         DOWNLOAD.find_iter(line).filter_map(|hit| Some(format!("{} {}", hit.as_str(), reader(&line[hit.end()..])?)));
-    texts.filter(|text| !PIPED.is_match(text))
+    texts.filter(|text| PIPED.find(text).is_none_or(|known| known.start() > 0))
 }
 
 /// The unpinned packages that one line fetches, and whether a manifest names each.

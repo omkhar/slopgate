@@ -157,6 +157,11 @@ fn a_job_that_could_have_the_name_of_the_gate_belongs_to_it() {
         "   # x\n    name: slop${{ 'gate' }}",
         "    steps:\n      - run: echo \\\n    name: slop${{ 'gate' }}",
         "    env: {A: \"a\nb\"}\n    name: slop${{ 'gate' }}",
+        "    name: slop${{ 'gate' }}\t# x",
+        "    name: Slopgate\t# x",
+        "    name: \"Slopgate\"\t",
+        "    name: \"\n      Slopgate\"",
+        "    name: '\n      Slopgate'",
     ] {
         assert_eq!(added(&job(name)).last(), Some(&"gate_workflow"), "{name}");
     }
@@ -170,6 +175,7 @@ fn a_job_that_could_have_the_name_of_the_gate_belongs_to_it() {
         "    name: \"a \\u00e9\"",
         "    env:\n      name: ${{ github.ref }}",
         "    permissions: {}",
+        "    name: slop${{ 'gate' }}#x",
         &matrix("[a, b]"),
     ] {
         assert_eq!(added(&job(name)), NONE, "{name}");
@@ -242,7 +248,7 @@ fn a_workflow_whose_jobs_are_not_at_the_left_edge_is_compared_as_a_whole() {
 #[test]
 fn a_name_of_the_gate_that_a_line_end_splits_counts() {
     for end in ["\n", "\r", "\u{85}", "\u{2028}", "\u{2029}"] {
-        let text = format!("on: push\njobs:\n  a:\n    name: \"slop\\{end}  gate\"\n    steps: []\n");
+        let text = format!("on: push\njobs:\n  a:\n    name: \"slop\\{end}      gate\"\n    steps: []\n");
         assert_eq!(stops(&[("README.md", "x\n")], &[(CI, &text)]), ["gate_workflow"], "{end:?}");
         assert_eq!(stops(&[("README.md", "x\n")], &[(CI, &text.replace("slop", "slow"))]), NONE, "{end:?}");
     }
@@ -351,8 +357,8 @@ fn a_job_name_that_nobody_can_follow_holds_the_whole_workflow() {
     let stops = |name: &str, key: &str| {
         let repo = Repo::new(&[(workflow, &of(name, key, "one"))]);
         let base = repo.measure();
-        assert_eq!(base.more["gate_workflow"].len(), 1, "{name}");
-        assert_eq!(base.more["gate_workflow"][0].line, 5);
+        let names = base.more["gate_workflow"].iter().filter(|item| item.text().contains("the name of the gate"));
+        assert_eq!(names.map(|item| item.line).collect::<Vec<_>>(), [5], "{name}");
         repo.commit(&[(workflow, &of(name, key, "two"))], "an edit of another job");
         !failing(&base, &repo.measure()).is_empty()
     };
@@ -361,9 +367,81 @@ fn a_job_name_that_nobody_can_follow_holds_the_whole_workflow() {
     assert!(!stops("'slop${{ inputs.x }}'", "needs: []"));
     assert!(stops("slop${{ inputs.x }}", "strategy: *list"), "an alias");
     assert!(stops("slop${{ inputs.x", "needs: []"), "an expression that goes on");
-    assert!(stops("\"slop${{ inputs.x }}", "needs: []"), "a quote that goes on");
-    assert!(stops("'slop${{ inputs.x }}", "needs: []"), "another quote that goes on");
+    assert!(stops("\"slop${{ inputs.x }}\n      \"", "needs: []"), "a quote that goes on");
+    assert!(stops("'slop${{ inputs.x }}\n      '", "needs: []"), "another quote that goes on");
     assert!(stops("*name", "needs: []"));
+}
+
+#[test]
+fn a_job_whose_keys_nobody_can_find_is_asked_about() {
+    let of = |job: &str, run: &str| {
+        let last = format!("  last:\n    runs-on: x\n    steps:\n      - run: {run}\n");
+        format!("on: push\njobs:\n  a:\n    runs-on: x\n{job}\n{last}")
+    };
+    let name = "    name: slop${{ 'gate' }}";
+    // A text goes on at the column of a key, or before it, and a key comes after it.
+    for text in [
+        "    env:\n      A: \"x\n   y\"\n    name: b",
+        "    env:\n      A: 'it''s\n   y'\n    name: b",
+        "    env:\n      A: \"x\\\"\n   y\"\n    name: b",
+        "    env:\n      A: \"x\n  b\n   c\"\n    name: b",
+        "    env:\n      A: \"x\n  b:\n   c: y\"\n    name: b",
+        "    env:\n      A: &a !!str \"x\n   y\"\n    name: b",
+        "    env:\n      \"A\": \"x\n        z\n   y\"\n    name: b",
+        "    env: {A: b', B: \"x\n   }\"}\n    name: b",
+        "    env: {\"A\":\"}\",'B':'}',C: x \"y, D: \"}\",\n   E: z}\n    name: b",
+        "    env: {A: [b], B: b[,\n   E: z}\n    name: b",
+        "    env: # \"\n      A: x\n        \"y\n      B: \"x\n   y\"\n    name: b",
+        "    env:\n      A: |\n        \"y\n      B: \"x\n   y\"\n    name: b",
+        "    env:\n      A: \"x\n       b\"\n      B: \"x\n   y\"\n    name: b",
+        "    container:\n      env:\n        A: \"x\n    b\"\n      image: x",
+        "    container:\n      env: {\n    }\n      image: x",
+        "    container:\n      env:\n        A: \"x\n  b\"\n      image: x",
+        "    env:\n      A: {B: ${{ c }},\n   E: z}\n    name: b",
+        "    needs: [b, \"]\n   y\"]\n    name: b",
+        "    steps:\n      - x\n      - \"x\n   y\"",
+        "    strategy:\n      matrix: {\n    }\n      image: x",
+        "    steps:\n      - \"x\n   y\"",
+        "    steps:\n      - ? x\n        : \"x\n   y\"",
+        "    env: [a\n          \"b, \"c]\n   x: y\n          \"]\n    name: Slopgate",
+        "    env: [#, \"b\n          c, \"\n   x: y\"]\n    name: Slopgate",
+        "    env: ['b'#, \"b\n          , \"\n   x: y\"]\n    name: Slopgate",
+        "    env: {a: b\n          'c, d: 'e}\n   x: y\n          '}\n    name: Slopgate",
+        "  b: {\n    name: Slopgate,\n    steps: []}",
+        "  b:\n    {name: Slopgate, steps: []}",
+    ] {
+        let (base, head) = (of("    name: b", "make"), of(text, "make"));
+        assert_eq!(stops(&[(CI, &base)], &[(CI, &head)]).last(), Some(&"gate_workflow"), "{text}");
+        // What else the file holds can change what that job is.
+        assert_eq!(stops(&[(CI, &head)], &[(CI, &of(text, "test"))]), ["gate_workflow"], "{text}");
+        assert_eq!(stops(&[(CI, &head)], &[(CI, &base)]), NONE, "{text}");
+    }
+    let found = measured(&[(CI, &of("    env:\n      A: \"x\n   y\"", "make"))]);
+    assert_eq!(found.more["gate_workflow"].iter().map(|item| item.line).collect::<Vec<_>>(), [3]);
+    let hidden = "    env:\n      A: \"x\n   y\"\n";
+    assert_eq!(stops(&[(CI, &of("", "make"))], &[(CI, &of(&format!("{hidden}{name}"), "make"))]), ["gate_workflow"]);
+    // The texts and the brackets of ordinary workflows.
+    for text in [
+        "    needs: [\n      a,\n      b\n    ]\n    name: b",
+        "    if: a == 'b' &&\n      \"c\" == d\n    name: b",
+        "    if: ${{ a && 'b' }} # \"\n    name: it's [b",
+        "    name: \"a # b\"\n    if: !a || '{'",
+        "    steps:\n      - run: |\n          echo \"a\n\n          b {\n          'c\n    name: b",
+        "    steps:\n      - run: >-\n          echo \"a\n      # \"\n      - \"b\"\n    name: b",
+        "    steps:\n      - |\n        echo \"a\n    name: b",
+        "    steps:\n      - run: echo it's \"a\n          '\n        env:\n          A: b\n    name: b",
+        "    env:\n      A: \"x\n        y\"\n      B: 'a\\'\n    name: b",
+        "    env: {A: \"b]\", 'B': 'c''}', C: [d, {e: f}], G: h:\"i, H: a#b, I: b&c}\n    name: b",
+        "    env:\n      A: bbbbbb-c\n        \"d\n      B: bbbbbb - c\n        \"d\n      C: -b\n        'd\n    name: b",
+        "    env:\n      A: b\":\"c\n      B: b, 'c\n    name: b",
+        "    env: &a\n      A: 'b: '\n      B: \"\\\"\"\n      C: a:\"b\n    name: b",
+        "    env:\n      A:\n        b \"c\n        \"d\n    name: b",
+        "    env:\n      A: \"x\ny\"\n    name: b",
+        "    env: [a # , \"\n      , b]\n    name: b",
+        "    env: [a\n          \"b, c\n          'd, \"e\n          f\"]\n    name: b",
+    ] {
+        assert_eq!(stops(&[(CI, &of("", "make"))], &[(CI, &of(text, "make"))]), NONE, "{text}");
+    }
 }
 
 #[test]

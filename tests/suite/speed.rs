@@ -34,6 +34,8 @@ fn brackets_without_an_end() {
 fn commands_without_an_end() {
     is_fast("a.sh", "npm i a; pip install b; ");
     is_fast("b.sh", "pip install b; ");
+    is_fast("action.yml", "image: *a\n");
+    is_fast(".github/workflows/a.yml", "on: x\njobs:\n  a:\n    container: *a\n    name: \"x\n   y\n");
 }
 
 #[test]
@@ -118,7 +120,8 @@ fn the_additions_search_only_pieces() {
 
 #[test]
 fn lines_of_the_longest_piece() {
-    for unit in [". <(curl eval `curl ` ", "npm i a npx -y b ", "${{'${{}}'", "t.Skip(\"", "{\"a\\\\\"uses"] {
+    for unit in [". <(curl eval `curl ` ", "npm i a npx -y b ", "${{'${{}}'", "t.Skip(\"", "{\"a\\\\\"uses", ",image:&"]
+    {
         for name in ["a.sh", ".github/workflows/a.yml", "tests/test_a.py", "go.mod"] {
             let line = format!("    name: {}\n", unit.repeat(4080 / unit.len()));
             is_fast(name, &line);
