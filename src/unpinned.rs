@@ -112,6 +112,9 @@ pattern!(SHOWN, r#"^([^"'`\\{]*?)(?:(?:;|&&|\|\|)\s*echo\s+(?:"[^"`$\\]*"|'[^']*
 pattern!(HERE, r#"<<-?\s*(?:(\w+)|"(\w+)"|'(\w+)')"#);
 // These only write what they read, and nothing else in the line may run it.
 pattern!(WRITES, r"(?:^|[\s(])(?:cat|tee)\s[^;&|]*<<");
+pattern!(ESCAPED, r"\\.");
+// The same where it goes to the user.
+pattern!(SAYS, r"(?:^|[\s(])cat\s(?:[^;&|]|>&2)*<<");
 pattern!(READER, r"\|\s*(?:tee|cat|sed|grep)\s");
 pattern!(
     MAY_RUN,
@@ -130,6 +133,8 @@ struct Texts {
     held: Vec<(usize, String)>,
     /// Whether some line before could start a text that this does not follow.
     unsure: bool,
+    /// Whether to follow also what version 2.5.0 does not.
+    wide: bool,
 }
 
 impl Texts {
@@ -141,8 +146,10 @@ impl Texts {
             (self.here, self.held) = (None, Vec::new());
             return true;
         }
+        // The shell does not run what has a backslash before it.
+        let bare = if self.wide { ESCAPED.replace_all(text, "") } else { text.into() };
         let left = !text.is_empty() && line.len() - line.trim_start().len() < *column;
-        if left || (*open && (text.contains("$(") || text.contains('`'))) {
+        if left || (*open && (bare.contains("$(") || bare.contains('`'))) {
             (self.here, self.unsure) = (None, true);
             return false;
         }
@@ -156,7 +163,7 @@ impl Texts {
         if !self.unsure
             && let [op] = &HERE.captures_iter(line).collect::<Vec<_>>()[..]
             && bare.matches("<<").count() == 1
-            && WRITES.is_match(&bare)
+            && (WRITES.is_match(&bare) || self.wide && SAYS.is_match(&bare))
             && !MAY_RUN.is_match(line)
             && bare.matches('|').count() == READER.find_iter(&bare).count()
         {
@@ -363,9 +370,11 @@ pub(crate) fn find(file: &Tracked, long: &mut Vec<(usize, u64)>) -> Vec<(usize, 
     // The same text, where a backslash in a comment joins nothing.
     let mut apart = String::new();
     let mut texts = Texts { unsure: !shell || file.suffix == ".json", ..Texts::default() };
+    // The same for the items that version 2.5.0 does not have.
+    let mut said = Texts { unsure: texts.unsure, wide: true, ..Texts::default() };
     // A download that ends in a pipe, and its line.
     let mut open: Option<(usize, String)> = None;
-    let (mut files, mut block, mut is_notes) = (words::Files::new(), Block::default(), false);
+    let (mut files, mut block, mut is_text) = (words::Files::new(), Block::default(), false);
     let lines = file.lines.iter().enumerate();
     let lines = lines.flat_map(|(number, line)| line.split(LINE_ENDS).map(move |line| (number, line)));
     // The empty line ends a command that would go on after the last one.
@@ -374,8 +383,9 @@ pub(crate) fn find(file: &Tracked, long: &mut Vec<(usize, u64)>) -> Vec<(usize, 
         let end = if number == file.lines.len() { " \\" } else { "" };
         let is_odd = file.lines.get(number).is_none_or(|line| line.contains(LINE_ENDS));
         block.is_lost = block.is_lost || is_odd;
-        // A command can go on from a line before into the notes.
-        is_notes = yaml && block.is_notes(line) && (is_notes || joined.is_empty());
+        // A command can go on from a line before into a text.
+        let is_said = said.holds(number, line);
+        is_text = (yaml && block.is_notes(line) || is_said) && (is_text || joined.is_empty());
         if joined.is_empty() {
             start = number;
             apart.clear();
@@ -407,6 +417,10 @@ pub(crate) fn find(file: &Tracked, long: &mut Vec<(usize, u64)>) -> Vec<(usize, 
         }
         // Another reader can end a line where the shell does not.
         texts.unsure = texts.unsure || file.lines.get(number).is_some_and(|line| line.contains(LINE_ENDS));
+        said.unsure = said.unsure || is_odd;
+        if !is_text {
+            said.without(&joined, yaml);
+        }
         let read = if texts.unsure { &joined } else { texts.without(&joined, yaml) };
         // A backslash in a comment joins nothing, so a joined line is read as a whole.
         let shown = if texts.unsure || start < number { None } else { SHOWN.captures(read) };
@@ -417,7 +431,7 @@ pub(crate) fn find(file: &Tracked, long: &mut Vec<(usize, u64)>) -> Vec<(usize, 
             in_texts.extend(texts_here.iter().map(|package| (start + 1, format!("{package}{end}"))));
         }
         let idle = file.name.contains("ISSUE_") || files.is_empty() && !read.contains("curl") && !read.contains("wget");
-        if shell && !idle && !is_notes && (number == file.lines.len() || !read.is_empty()) {
+        if shell && !idle && !is_text && (number == file.lines.len() || !read.is_empty()) {
             let read = if yaml { in_yaml(read) } else { read.into() };
             texts_here.extend_from_slice(&known);
             let apart = Some(apart.as_str()).filter(|text| text.contains('\n'));
@@ -439,6 +453,9 @@ pub(crate) fn find(file: &Tracked, long: &mut Vec<(usize, u64)>) -> Vec<(usize, 
             open = last.filter(|_| !SAID.is_match(read)).map(|(download, _)| (start + 1, download.to_owned()));
         }
         joined.clear();
+    }
+    for (number, line) in said.held {
+        found.extend(words::read(&mut files, number + 1, &line, &[]));
     }
     for (number, line) in texts.held {
         found.extend(on_line(&line, shell, posix).into_iter().map(|package| (number + 1, package)));

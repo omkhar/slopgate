@@ -20,7 +20,7 @@ pattern!(
 // What runs the words in the bracket after it. After another name or `=` they are the values of a function or a list.
 pattern!(
     CALLS,
-    r"(?:^|[^\w=])$|(?:^|\W)(?:if|elif|while|until|then|else|do|time|system|popen|exec\w*|spawn\w*|run|call|check_\w+)$"
+    r"(?:^|[^\w=])$|(?:^|\W)(?:if|elif|while|until|then|else|do|time|system|[Pp]open|exec\w*|spawn\w*|run|call|check_\w+)$"
 );
 // What a download can go through and still be a script.
 pattern!(FILTER, r"^(?:tee|cat|sed|tr|base64|gunzip|gzip|zcat|unxz|xz|bunzip2|bzip2|zstd)$");
