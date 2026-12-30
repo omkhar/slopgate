@@ -74,6 +74,16 @@ fn download<'a>(name: &str, rest: &'a [String]) -> Option<(&'a str, &'a str)> {
     Some((from, if remote { from.rsplit('/').next()? } else { file.unwrap_or("-") }))
 }
 
+/// Whether an address can give another file tomorrow.
+fn is_loose(from: &str) -> bool {
+    !FIXED.is_match(from) && NEWEST.is_match(from)
+}
+
+/// The name of a file without the folder that is the current one.
+fn bare(file: &str) -> &str {
+    file.trim_start_matches("./")
+}
+
 /// The files that the last ten lines downloaded, each with the line, the address and whether it got the mode of a program.
 pub(crate) type Files = HashMap<String, (usize, String, bool)>;
 
@@ -92,16 +102,20 @@ pub(crate) fn read(files: &mut Files, number: usize, line: &str, known: &[String
         let new = input.filter(|from| *piped && script == Some("-") && !known.iter().any(|known| known.contains(from)));
         found.extend(new.map(|from| runs(number, from)));
         input = input.filter(|_| *piped && FILTER.is_match(path));
-        let file = script.and_then(|file| files.remove(file.trim_start_matches("./")));
+        let file = script.and_then(|file| files.remove(bare(file)));
         found.extend(file.map(|(line, from, _)| runs(line, &from)));
+        // It writes a copy and hands the download on.
+        if let Some(from) = input.filter(|from| path == "tee" && is_loose(from)) {
+            files.extend(rest.iter().map(|file| (bare(file).to_owned(), (number, from.to_owned(), false))));
+        }
         let made = matches!(&path[..], "chmod" | "install") && rest.iter().any(|word| MODE.is_match(word));
         for word in rest.iter().filter(|_| made) {
-            files.entry(word.trim_start_matches("./").to_owned()).and_modify(|file| file.2 = true);
+            files.entry(bare(word).to_owned()).and_modify(|file| file.2 = true);
         }
         match download(path, rest).filter(|_| matches!(&path[..], "curl" | "wget")) {
             Some((from, "-")) => input = Some(from),
-            Some((from, file)) if !FIXED.is_match(from) && NEWEST.is_match(from) => {
-                files.insert(file.trim_start_matches("./").to_owned(), (number, from.to_owned(), false));
+            Some((from, file)) if is_loose(from) => {
+                files.insert(bare(file).to_owned(), (number, from.to_owned(), false));
             }
             _ => {}
         }

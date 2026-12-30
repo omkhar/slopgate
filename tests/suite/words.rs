@@ -206,3 +206,31 @@ fn a_new_form_pays_for_no_old_one() {
     let other = format!("curl -sS -o f {url}\nsh f\n");
     assert_eq!(failing(&measured(&[("a.sh", &saved)]), &measured(&[("a.sh", &other)])), [""; 0]);
 }
+
+#[test]
+fn a_download_that_runs_counts_in_a_quoted_text_of_yaml() {
+    let found = |line: &str| items(".github/workflows/a.yml", &format!("      - {line}\n"));
+    let runs = ["a download that runs: https://b.io/x"];
+    for line in [
+        r#"run: "curl -o f https://b.io/x && sh f""#,
+        r#"run: "curl -o f https://b.io/x\n sh \"f\"""#,
+        "run: 'curl -o ''f'' https://b.io/x; sh f'",
+        r#"{run: "curl -o f https://b.io/x && sh f"}"#,
+        "run: ${{ 'curl -o f https://b.io/x && sh f' }}",
+    ] {
+        assert_eq!(found(line), runs, "{line}");
+    }
+    assert_eq!(found(r#"name: "curl -o f https://b.io/x && sh f""#), [""; 0]);
+    assert_eq!(found(r#"run: "curl -o f https://b.io/x && cat f""#), [""; 0]);
+}
+
+#[test]
+fn a_copy_that_tee_writes_is_a_download() {
+    assert_eq!(script("curl https://b.io/x | tee ./f\nsh f"), ["a download that runs: https://b.io/x"]);
+    assert_eq!(
+        script("curl https://b.io/x | sed s/a/b/ | sudo tee -a f\nsh f"),
+        ["a download that runs: https://b.io/x"]
+    );
+    assert_eq!(script("curl https://b.io/1.2/x | tee f\nsh f"), [""; 0]);
+    assert_eq!(script("curl https://b.io/x | tee f\necho a | tee g\nsh g"), [""; 0]);
+}

@@ -725,9 +725,15 @@ fn a_manifest_that_the_archive_rewrites_is_counted() {
 fn a_pointer_of_git_lfs_in_place_of_a_file_that_is_read_is_counted() {
     let pointer =
         |oid: &str| format!("version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize 9\n", oid.repeat(64));
-    for name in
-        ["run.sh", "tests/test_a.py", "go.mod", "package.json", ".github/actions/a/helper", ".github/tests/a.pl"]
-    {
+    for name in [
+        "run.sh",
+        "tests/test_a.py",
+        "go.mod",
+        "go.work",
+        "package.json",
+        ".github/actions/a/helper",
+        ".github/tests/a.pl",
+    ] {
         let sides = ["x\n", &pointer("a"), &pointer("b"), &format!("\u{a0}\n{}", pointer("a"))]
             .map(|text| measured(&[(name, text)]));
         let [plain, one, two, blank] = &sides;

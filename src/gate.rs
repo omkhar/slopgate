@@ -87,30 +87,29 @@ fn new_copies(head: &Measured, base: &Measured) -> HashSet<(usize, usize)> {
     copies::places(head.copies.iter().filter(made))
 }
 
-/// The newest version that the comments of each file name for the gate itself, or an empty one. What is no number counts as 0.
-fn gate_versions(side: &Measured) -> HashMap<&str, Vec<u64>> {
-    let mut found: HashMap<&str, Vec<u64>> = HashMap::new();
+/// The oldest and the newest version that the comments of each file name for the gate itself. What is no number counts as 0,
+/// and a comment without a true version as an empty one.
+fn gate_versions<'a>(side: &'a Measured, folder: &str) -> HashMap<&'a str, (Vec<u64>, Vec<u64>)> {
+    let digits = |part: &str| part.split(|c: char| !c.is_ascii_digit()).next().and_then(|part| part.parse().ok());
+    let read = |version: &String| version.split('.').map(|part| digits(part).unwrap_or_default()).collect::<Vec<u64>>();
+    let mut found: HashMap<&str, (Vec<u64>, Vec<u64>)> = HashMap::new();
     for pin in side.pins.iter().filter(|pin| pin.action == GATE) {
-        let newest = found.entry(&pin.file).or_default();
-        for version in pin.versions.iter() {
-            let digits =
-                |part: &str| part.split(|c: char| !c.is_ascii_digit()).next().and_then(|part| part.parse().ok());
-            let version = version.split('.').map(|part| digits(part).unwrap_or_default()).collect();
-            *newest = std::mem::take(newest).max(version);
+        let version = pin.versions.iter().filter(|_| !is_false(pin, folder)).map(read).max().unwrap_or_default();
+        let (oldest, newest) = found.entry(&pin.file).or_insert_with(|| (version.clone(), version.clone()));
+        if version < *oldest {
+            *oldest = version;
+        } else if version > *newest {
+            *newest = version;
         }
     }
     found
 }
 
-/// Take the comment from the pin of the version that runs when it names another one: then it says nothing. The runner holds
+/// Whether this is the pin of the version that runs and its comment names another one: then it says nothing. The runner holds
 /// an action in a folder with the name of its commit.
-fn drop_false_versions(side: &mut Measured, folder: &str) {
+fn is_false(pin: &Pin, folder: &str) -> bool {
     let is_own = |version: &String| concat!(env!("CARGO_PKG_VERSION"), ".").starts_with(&format!("{version}."));
-    for pin in side.pins.iter_mut().filter(|pin| pin.action == GATE && folder.ends_with(&*pin.reference)) {
-        if !pin.versions.iter().all(is_own) {
-            pin.versions = [].into();
-        }
-    }
+    pin.action == GATE && folder.ends_with(&*pin.reference) && !pin.versions.iter().all(is_own)
 }
 
 /// The known actions that are at another commit while the comment still names an old version or lost it, and those that were
@@ -154,7 +153,7 @@ fn moved<'a>(base: &Measured, head: &'a Measured) -> Vec<&'a Item> {
         }
     };
     // One place can name the version for all.
-    let new = head.pins.iter().filter(|pin| !pin.versions.is_empty() && !is_old(pin));
+    let new = head.pins.iter().filter(|pin| !pin.versions.is_empty() && !is_false(pin, &head.folder) && !is_old(pin));
     let new: HashSet<(&str, &str)> = new.map(|pin| (&*pin.action, &*pin.reference)).collect();
     let is_moved = |pin: &&Pin| {
         let at = (&*pin.action, &*pin.reference);
@@ -169,8 +168,9 @@ fn moved<'a>(base: &Measured, head: &'a Measured) -> Vec<&'a Item> {
         let is_lost = || more(COMMIT, file) < 0 || (more(COMMIT, "") < 0 && more(LOOSE, file) > 0);
         pinned.contains(at.0) && more(at.1, file) > 0 && (is_lost() || is_new())
     };
-    let (old, new) = (gate_versions(base), gate_versions(head));
-    let is_lower = |file: &str| old.get(file).zip(new.get(file)).is_some_and(|(old, new)| new < old);
+    let (old, new) = (gate_versions(base, &head.folder), gate_versions(head, &head.folder));
+    let is_lower =
+        |file: &str| old.get(file).zip(new.get(file)).is_some_and(|(old, new)| new.0 < old.0 || new.1 < old.1);
     let lower = head.pins.iter().filter_map(|pin| pin.lower.as_deref()).filter(|item| is_lower(&item.file));
     head.pins.iter().filter(is_moved).map(|pin| &pin.item).chain(lower).collect()
 }
@@ -414,9 +414,7 @@ pub fn ci(root: &Path) -> Result<u8> {
         let worktree = Worktree::add(root, &base_sha)?;
         let (mut base, mut head, left_out) = measure_both(root, &worktree.path, Tools::from_env())?;
         base.follow(&renames(root, &base_sha, "HEAD"));
-        for side in [&mut base, &mut head] {
-            drop_false_versions(side, env("GITHUB_ACTION_PATH").trim_end_matches('/'));
-        }
+        env("GITHUB_ACTION_PATH").trim_end_matches('/').clone_into(&mut head.folder);
         for tool in left_out {
             notes.push(format!("Note: `{tool}` could not run, so its language was matched by name."));
         }

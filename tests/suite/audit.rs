@@ -172,6 +172,7 @@ fn a_release_that_is_two_weeks_old_is_the_oldest_that_the_audit_accepts() {
     tag("v2.9.0", &audit.first_with_action, 30);
     tag("v2.10.0", &head, 13);
     tag("v3.0.0", &audit.unsupported, 30);
+    tag("v2.12.0-rc1", &head, 30);
     assert!(accepts(&action) && !accepts(&form), "a new release is not due, and one beside main never is");
     tag("v2.11.0", &head, 15);
     assert!(!accepts(&action) && accepts(&with_action(&head)) && accepts(&workflow_only(&head)));

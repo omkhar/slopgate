@@ -220,6 +220,8 @@ pub struct Measured {
     plain: BTreeMap<&'static str, Vec<Item>>,
     /// The actions, each with its commit or tag. One of them is an item only beside the pins of the base.
     pins: Vec<manifest::Pin>,
+    /// The folder of the version of slopgate that runs, if a runner says it.
+    folder: String,
     /// Whether the budget ended the search, so that `pins` can lack some.
     is_cut: bool,
     /// The copies in the tests behind the additions to `duplicate_lines`.
@@ -427,7 +429,9 @@ fn tracked(root: &Path, budget: &Budget) -> Result<(Vec<Tracked>, Vec<String>, U
         }
         // Git LFS holds the text elsewhere. It reads a pointer with any blanks before it.
         let start = String::from_utf8_lossy(&bytes[..bytes.len().min(1024)]);
-        if (runs || SOURCE.contains(&suffix.as_str())) && start.trim_start().starts_with("version http") {
+        if (runs || manifest::is_late(name) || SOURCE.contains(&suffix.as_str()))
+            && start.trim_start().starts_with("version http")
+        {
             silent.push((name.to_owned(), "pointer"));
         }
         // GitHub runs the committed text and a checkout holds the other, so both are read.

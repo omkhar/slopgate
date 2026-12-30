@@ -543,6 +543,24 @@ fn the_version_of_the_gate_goes_only_up_and_is_the_one_that_runs() {
     ] {
         assert_eq!(gate(before, &old, version, &folder(&old)).0, expected, "{before} {version}");
     }
+    // A false comment in the base still names an old version, so another use cannot move beside it.
+    let use_of = |commit: &str| format!("jobs:\n  a:\n    steps:\n      - uses: omkhar/slopgate@{commit} # v2.5.0\n");
+    let name = ".github/workflows/o.yml";
+    for running in [&old, &new] {
+        let repo = Repo::new(&[(GATE_ACTION, &pin(&old, &own)), (name, &use_of(&old))]);
+        repo.commit(&[(name, &use_of(&new))], "move");
+        let env = [("SLOPGATE_BASE", &*repo.base_sha), ("GITHUB_ACTION_PATH", &folder(running))];
+        let out = repo.run(&["ci"], &env);
+        assert!(code(&out) == 1 && stdout(&out).contains("its version is not new"), "{}", stdout(&out));
+    }
+    // One of two uses cannot go down beside the other.
+    let two = |version: &str| {
+        let line = |version: &str| format!("  - uses: omkhar/slopgate@{old} # {version}\n");
+        measured(&[("b/action.yml", &format!("steps:\n{}{}", line("v2.4.0"), line(version)))])
+    };
+    assert_eq!(failing(&two("v2.4.0"), &two("v2.1.0")), ["dependencies"]);
+    assert_eq!(failing(&two("v2.4.0"), &two("v2.5.0")), [""; 0]);
+    assert_eq!(failing(&two("v2.5.0"), &two("v2.4.0")), ["dependencies"]);
     // Each file is compared with itself, and another action may go back.
     let other = |version: &str| pin(&old, version).replace("omkhar/slopgate", "b/a");
     let side = |one: &str, two: &str, three: &str| {

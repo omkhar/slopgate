@@ -1,6 +1,8 @@
 //! Packages that a script or a workflow fetches without a fixed version. No manifest names them, so nobody sees an
 //! update, and the next run can fetch other code.
 
+use std::borrow::Cow;
+
 use crate::{
     GITHUB, Kind, Tracked, digest, hash, is_comment,
     more::{LINE_ENDS, unescaped},
@@ -76,6 +78,9 @@ pattern!(FETCHES, r"@(?:latest|main|master|HEAD)|curl|wget|pip|uv|np[mx]|bunx|ya
 
 // An expression that is only a text.
 pattern!(LITERAL, r"\$\{\{\s*'([^']*)'\s*\}\}");
+
+// A command in quotes, as YAML allows.
+pattern!(QUOTED, r#"^[-\s{]*run:\s+(?:"((?:[^"\\]|\\.)*)"|'((?:[^']|'')*)')[\s},]*$"#);
 
 // A text that a variable gets. The shell runs no command in it.
 pattern!(
@@ -262,6 +267,17 @@ fn in_text(line: &str, known: &[String]) -> Vec<String> {
     found.map(|package| format!("{package} in a text\n")).collect()
 }
 
+/// The commands that YAML and GitHub make of a line that holds them in quotes, each in a line.
+fn in_yaml(line: &str) -> Cow<'_, str> {
+    let line = LITERAL.replace_all(line, "$1");
+    let Some(hit) = QUOTED.captures(&line) else { return line };
+    let text = match (hit.get(1), hit.get(2)) {
+        (Some(text), _) => unescaped(text.as_str()).replace("\\n", "\n").replace("\\\"", "\"").replace("\\t", " "),
+        (_, text) => text.map_or("", |text| text.as_str()).replace("''", "'"),
+    };
+    Cow::Owned(text)
+}
+
 /// Each line that fetches an unpinned package: the number, from 1, and the package. A command that is too long goes to `long`.
 pub(crate) fn find(file: &Tracked, long: &mut Vec<(usize, u64)>) -> Vec<(usize, String)> {
     // Elsewhere YAML is the settings of some program, and a text in it is no command.
@@ -313,13 +329,18 @@ pub(crate) fn find(file: &Tracked, long: &mut Vec<(usize, u64)>) -> Vec<(usize, 
         // A backslash in a comment joins nothing, so a joined line is read as a whole.
         let shown = if texts.unsure || start < number { None } else { SHOWN.captures(read) };
         let read = shown.and_then(|hit| hit.get(1)).map_or(read, |command| command.as_str());
-        let known = on_line(read, shell);
+        let (known, mut texts_here) = (on_line(read, shell), Vec::new());
         if yaml && in_texts.len() <= MANY && read.contains(['\\', '{']) {
-            in_texts.extend(in_text(read, &known).into_iter().map(|package| (start + 1, package + end)));
+            texts_here = in_text(read, &known);
+            in_texts.extend(texts_here.iter().map(|package| (start + 1, format!("{package}{end}"))));
         }
         let idle = file.name.contains("ISSUE_") || files.is_empty() && !read.contains("curl") && !read.contains("wget");
         if shell && !idle && (number == file.lines.len() || !read.is_empty()) {
-            found.extend(words::read(&mut files, start + 1, &EXPRESSION.replace_all(read, "$$0"), &known));
+            let read = if yaml { in_yaml(read) } else { read.into() };
+            texts_here.extend_from_slice(&known);
+            for line in EXPRESSION.replace_all(&read, "$$0").split('\n') {
+                found.extend(words::read(&mut files, start + 1, line, &texts_here));
+            }
         }
         found.extend(known.into_iter().map(|package| (start + 1, package + end)));
         if shell && !read.trim().is_empty() {
