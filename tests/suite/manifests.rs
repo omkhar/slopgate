@@ -376,6 +376,16 @@ fn another_source_of_a_known_package_counts() {
         ("requirements.txt", pip(""), pip("-f a${A}")),
         ("requirements.txt", pip("a==1"), pip("a @ \\\n  ${A}")),
         ("requirements.txt", pip("a @ x"), pip("a @b${A}")),
+        ("requirements.txt", pip("-e .[b]"), pip("-e ${A}[b]")),
+        ("requirements.txt", pip("-e .[b]"), pip("-e .[b]${A}")),
+        ("requirements.txt", pip("-e ."), pip("-e ./${A}")),
+        ("requirements.txt", pip(""), pip("--extra-index-url=[${A}]")),
+        ("requirements.txt", pip(""), pip("--index-url \\\n  ${A}")),
+        ("requirements.txt", pip(""), pip("--index-url \\\n  \\\n  ${A}")),
+        ("requirements.txt", pip(""), pip("--index-url\\\n  ${A}")),
+        ("requirements.txt", pip("a==1"), pip("a @\\\n  ${A}")),
+        ("requirements.txt", pip(""), pip("\\\n  ${A}")),
+        ("requirements.txt", pip(""), pip("--trusted-host ${A}")),
     ] {
         assert!(asks(name, &before, &after), "{before} {after}");
     }
@@ -413,6 +423,12 @@ fn another_source_of_a_known_package_counts() {
         ("requirements.txt", pip("b"), pip("b[${A}] ; ${B} == \"x\" and python_version in ${C}")),
         ("requirements.txt", pip(""), pip("-r a${A}.txt\n--requirement=${A}\n-c ${A}\n--constraint ${A}")),
         ("requirements.txt", pip("b==1"), pip("b==1 --hash=sha256:${A}")),
+        ("requirements.txt", pip("-e .[b]"), pip("-e .[${A}]")),
+        ("requirements.txt", pip("-e .[b]"), pip("--editable=.[b,${A}]")),
+        ("requirements.txt", pip("-e .[b]"), pip("--editable .[${A}]")),
+        ("requirements.txt", pip("b==1"), pip("b== \\\n  ${A}")),
+        ("requirements.txt", pip("b==1"), pip("b == \\\n  \\\n  ${A}")),
+        ("requirements.txt", pip("b"), pip("--no-binary ${A}\n--only-binary=${B}\nb")),
         ("requirements.txt", pip(""), pip("# -i ${A}\n  # -i https:\\\n//b.io/a")),
         ("requirements.txt", pip("-i https://${A}@b.io/a"), pip("--index-url https://${A}@b.io/a # ${B}")),
     ] {
@@ -555,6 +571,17 @@ fn an_image_that_a_job_runs_in_counts_like_an_action() {
     assert!(!asks(name, &either("node:18"), &either(digest).replace("18@sha256:ab", "20")));
     assert!(!asks(name, &either("node:18"), &either("node:18").replace(" ||", "  ||")));
     assert!(!asks(name, &either("b.io:5000/a:1"), &either("b.io:5000/a:2")));
+    let list = |one: &str, two: &str| {
+        job(&format!("container: ${{{{ fromJSON('[\"{one}\",\"{two}\"]')[github.run_attempt] }}}}"))
+    };
+    for image in ["node:20", "node:22-slim", "node:20@sha256:ab"] {
+        assert!(!asks(name, &list("node:18", "b:1"), &list(image, "b:2")), "{image}");
+    }
+    // Older versions ask here, because the last name has a folder.
+    assert!(asks(name, &list("node:18", "a/b:1"), &list("node:20", "a/b:1")));
+    for image in ["evil:20", "evil/node:18", "node/x:18", "b.io:5000/node:18", "node\",\"evil"] {
+        assert!(asks(name, &list("node:18", "b:1"), &list(image, "b:1")), "{image}");
+    }
     let behind = |end: &str| either("node:18").replace("}}", &format!("}}}}{end}"));
     assert!(!asks(name, &behind("/a:1"), &behind("/a:2@sha256:ab")));
     assert!(asks(name, &behind("/a:1"), &behind("/b:1")));

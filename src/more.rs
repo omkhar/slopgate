@@ -48,7 +48,7 @@ pattern!(
 // The key of an image, or one that can be it, in a form that `IMAGE` does not read.
 pattern!(ODD_IMAGE, r#"(?:^|[{,]\s*)(?:\?(?:\s|$)|\*\S+\s*:|(?:[&!]\S*\s+)+["']?image["']?\s*:)"#);
 // The tag and the digest of an image that is a text in an expression, or that ends in one.
-pattern!(REVISION, r"('(?:[\w.-]+(?::\d+)?/)?[\w./-]+|\}\}[\w./-]*)(?::[\w.-]+)?(?:@\w+:\w+)?('|$)");
+pattern!(REVISION, r#"(["'](?:[\w.-]+(?::\d+)?/)?[\w./-]+|\}\}[\w./-]*)(?::[\w.-]+)?(?:@\w+:\w+)?(["']|$)"#);
 /// No honest line names so many images.
 const MANY: usize = 50;
 pattern!(ACTION_FILE, r"(?:^|/)action\.ya?ml$");

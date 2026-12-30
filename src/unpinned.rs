@@ -26,6 +26,11 @@ pattern!(
     MORE_RUNS,
     r#"^\s*((?:[({]\s*)?(?:sudo\s+(?:-u\s+\w+\s+|-[^\s|;&]+\s+)*|(?:[\w./]*/)?env\s+|command\s+(?:-p\s+)*|(?:timeout|nice|nohup|exec)\s+(?:(?:-[^\s|;&]+|[\d.]+\w*)\s+)*|\w+=[^\s|;&"']*\s+)*["']?(?:[\w./]*/)?(?:(?:ba|z|da|k)?sh(?:$|[\s;&|)<>#"'`\\$])|(?:python[\d.]*|perl|node|ruby|php)(?:\s+-[BEISbdisuvw]+)*(?:\s+["']?(?:-|/dev/stdin)(?:(["'])|\s|$)|\s*(?:$|[;&|)>#"'`]|\d>))))"#
 );
+// A shell with a script of its own, one command that only writes or counts what it reads. Then nothing reads its output.
+pattern!(
+    OWN_SCRIPT,
+    r#"^(?:\s+-[a-z]+)*?\s+-[a-z]*c\s+["']\s*((?:cat|tee|wc|gpg|tar|grep|head|tail|sort)\s[^"'|;&`$\\()]*)["']\s*(?:$|(?:;|&&|\|\|)[^|]*$)"#
+);
 // The same, where the shell takes the download as its script.
 pattern!(
     TAKEN,
@@ -127,12 +132,19 @@ fn is_plain(download: &str) -> bool {
     DOWNLOAD.find(download).is_some_and(|known| known.len() == download.len())
 }
 
+/// Whether the shell at the start of `text` runs a harmless script of its own, for which the download is only data.
+fn has_own_script(shell: &regex::Captures, text: &str) -> bool {
+    // The pattern of a shell takes the sign after its name too.
+    let rest = &text[text[..shell[0].len()].trim_end().len()..];
+    OWN_SCRIPT.captures(rest).is_some_and(|hit| !MAY_RUN.is_match(&hit[1]) && !hit[1].contains(" --"))
+}
+
 /// The item of a download and of the program at the start of `text` that runs it. One that only the newer patterns read has a
 /// mark that no other item starts with, because the same words can also come from another place to cut them.
 fn run(download: &str, between: &str, text: &str) -> Option<String> {
     let plain = RUNS_INPUT.captures(text).filter(|_| is_plain(download));
     let mark = if plain.is_some() { "" } else { "run: " };
-    let hit = plain.or_else(|| MORE_RUNS.captures(text))?;
+    let hit = plain.or_else(|| MORE_RUNS.captures(text).filter(|hit| !has_own_script(hit, text)))?;
     // A dash with a quote keeps it, so that it does not pay for a plain one.
     let ends = |c: char| hit.get(2).is_none() && (c.is_whitespace() || ";&|)>#\"'`".contains(c));
     Some(format!("{mark}{download} {between}{}", hit.get(1)?.as_str().trim_end_matches(ends)))

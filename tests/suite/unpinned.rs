@@ -297,6 +297,52 @@ fn an_interpreter_that_reads_a_download_counts() {
     for line in ["curl \"a\" && echo \"b\" | sh", "curl a & echo 'b;' | sh", "curl \"a; b\" > c; sh"] {
         assert_eq!(script(line), [""; 0], "{line}");
     }
+    // A shell with a harmless script of its own does not run the download, and one whose script can run it does.
+    let own = |script: &str| [format!("| tr a b | sudo {script}"), format!("'https://b.io/x?a&b' | {script}")];
+    for text in [
+        "sh -c 'cat > /etc/apt/sources.list.d/a.list'",
+        "bash -ec \"wc -l\"",
+        "/bin/sh -e -c 'tar xz -C /opt' && make",
+        "sh -c 'gpg --dearmor > /etc/a.gpg'; make || true",
+    ] {
+        for line in own(text) {
+            let asks = !script(&format!("curl {line}")).is_empty();
+            assert_eq!(asks, text.contains(" --"), "{line}");
+        }
+    }
+    for text in [
+        "sh -c sh",
+        "sh -c 'sh'",
+        "sh -c 'cat' | sh",
+        "sh -c 'cat -' | sh",
+        "sh -c 'cat -' && true | sh",
+        "sh -c 'cat - | sh'",
+        "sh -c 'cat -; . /dev/stdin'",
+        "sh -c \"$(cat -)\"",
+        "sh -c \"cat $A\"",
+        "sh -c 'cat `x`'",
+        "sh -c 'cat <(x)'",
+        "sh -c 'tee /etc/profile.d/a.sh'",
+        "sh -c 'tar -I bash -x'",
+        "sh -c 'tar x --to-command=./a'",
+        "sh -c './a'",
+        "sh -c \"$A\"",
+        "sh -s 'cat -'",
+        "sh 'cat -'",
+        "sh -c 'cat -",
+        "sh -c 'cat -' > >(sh)",
+    ] {
+        for line in own(text) {
+            assert_eq!(script(&format!("curl {line}")).len(), 1, "{line}");
+        }
+    }
+    let plain = "curl -s https://b.io/x | sudo sh -c 'cat > a'";
+    assert_eq!(script(plain).len(), 1, "older versions ask about this one");
+    for filter in [
+        "tee f", "cat", "sed a", "tr a b", "base64", "gunzip", "gzip", "zcat", "unxz", "xz", "bunzip2", "bzip2", "zstd",
+    ] {
+        assert_eq!(script(&format!("{get} | {filter} | exec sh")), [format!("run: {get} | {filter} | exec sh")]);
+    }
     // A plain download asks also about such a name, as before.
     assert_eq!(script("curl a | sudo ksh.py"), ["curl a | sudo ksh"]);
     assert_eq!(script("curl 'a&b' | sudo ksh.py"), [""; 0]);
