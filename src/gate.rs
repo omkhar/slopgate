@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
+use std::hash::Hash;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -44,14 +45,19 @@ pub struct Verdict {
 }
 
 /// The items of `ours` that `theirs` does not have, counting copies.
-fn minus<'a>(ours: &'a [Item], theirs: &[Item]) -> Vec<&'a Item> {
-    let mut left: HashMap<(&str, usize), usize> = HashMap::new();
+fn minus<'a>(ours: &'a [Item], theirs: &'a [Item]) -> Vec<&'a Item> {
+    minus_by(ours, theirs, Item::identity)
+}
+
+/// The same when two items are equal that have the same `of`.
+fn minus_by<'a, T: Eq + Hash>(ours: &'a [Item], theirs: &'a [Item], of: fn(&'a Item) -> T) -> Vec<&'a Item> {
+    let mut left: HashMap<T, usize> = HashMap::new();
     for item in theirs {
-        *left.entry(item.identity()).or_default() += 1;
+        *left.entry(of(item)).or_default() += 1;
     }
     let mut found = Vec::new();
     for item in ours {
-        match left.get_mut(&item.identity()) {
+        match left.get_mut(&of(item)) {
             Some(count) if *count > 0 => *count -= 1,
             _ => found.push(item),
         }
@@ -141,7 +147,9 @@ fn additions<'a>(base: &'a Measured, head: &'a Measured, metric: &str) -> (Vec<&
     }
     let text = |item: &Item| item.key.strip_prefix(&printable(&item.file)).unwrap_or(&item.key).to_owned();
     let mut left: HashMap<String, usize> = HashMap::new();
-    for item in minus(of(base), of(head)).into_iter().filter(|_| MOVES.contains(&metric)) {
+    // An item that differs only in where the name of its file ends did not go, so it pays for nothing.
+    let went = minus_by(of(base), of(head), |item| &item.key);
+    for item in went.into_iter().filter(|_| MOVES.contains(&metric)) {
         *left.entry(text(item)).or_default() += 1;
     }
     let plain = |side: &'a Measured| side.plain.get(metric).map_or(side.of(metric), Vec::as_slice);

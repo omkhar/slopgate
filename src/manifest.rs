@@ -398,7 +398,10 @@ pub(crate) fn more(name: &str, lines: &[String]) -> BTreeSet<String> {
     };
     match base {
         "go.mod" => [required, replaced].into_iter().flat_map(|read| go_mod(lines, go_words, read)).collect(),
-        "package.json" | "pyproject.toml" | "Cargo.toml" => sources(base, &lines.join("\n")).unwrap_or_default(),
+        // A name or an address in them can hold the end of a line, which marks an item of another kind.
+        "package.json" | "pyproject.toml" | "Cargo.toml" => {
+            sources(base, &lines.join("\n")).into_iter().flatten().map(|source| printable(&source)).collect()
+        }
         _ if REQUIREMENTS_FILE.is_match(name) => {
             let option = |line: &String| Some(format!("pip:index {}", origin(&OPTION_ADDRESS.captures(line)?[1])));
             let mut found: BTreeSet<String> =

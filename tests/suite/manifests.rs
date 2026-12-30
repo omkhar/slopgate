@@ -770,3 +770,37 @@ fn a_module_that_two_readers_find_is_one_item() {
     let found = measured(&[("go.mod", go_mod), ("x.go", "package x\n\nimport \"a.io/b\"\n")]);
     assert_eq!(keys(&found, "dependencies"), ["go.mod: go:a.io/b"]);
 }
+
+#[test]
+fn the_end_of_a_line_in_a_source_is_a_part_of_it() {
+    let cargo = |ends: &str| format!("[package]\nname = \"p\"\n[dependencies]\na = {{ path = \"../x{ends}\" }}\n");
+    let npm = |ends: &str| format!("{{\"dependencies\": {{\"a\": \"file:../x{ends}\"}}}}\n");
+    for (name, text) in [("Cargo.toml", &cargo as &dyn Fn(&str) -> String), ("package.json", &npm)] {
+        for (before, after) in [("", "\\n"), ("\\n", "\\n\\n"), ("\\n", "\\n\\n\\n")] {
+            let [before, after] = [before, after].map(|ends| measured(&[(name, &text(ends))]));
+            assert_eq!(failing(&before, &after), ["dependencies"], "{name}");
+        }
+    }
+    // Another reader ends the line of this name of a package before the rest.
+    let odd = |ends: &str| format!("{{\"dependencies\": {{\"a{ends}\": \"1\"}}}}\u{2028}\n");
+    let [before, after] = ["\\n", "\\n\\n"].map(|ends| measured(&[("package.json", &odd(ends))]));
+    assert!(failing(&before, &after).contains(&"dependencies"));
+    // Only a newer kind of item has the end of a line in its key.
+    let marked = |text: &slopgate::Measured| -> Vec<bool> {
+        text.more["dependencies"].iter().map(|item| item.key.ends_with('\n')).collect()
+    };
+    assert_eq!(marked(&after), [false]);
+    assert_eq!(marked(&measured(&[("Cargo.toml", &cargo("\\n"))])), [false]);
+    let options = "--index-url ${A}\n\"--index-url\" https://e.io/x\n";
+    assert_eq!(marked(&measured(&[("requirements.txt", options)])), [true, true]);
+}
+
+#[test]
+fn an_item_that_only_changes_its_file_name_pays_for_no_other() {
+    let run = |text: &str| format!("curl {text} | sh\n");
+    let long = |text: &str| run(text) + "true\n";
+    let odd = ("a.sh: curl h/b.sh", long("h"));
+    let before = measured(&[("a.sh", &run("h/b.sh: curl h")), ("d.sh", &run("h"))]);
+    let after = measured(&[(odd.0, &odd.1), ("c.sh", &long("h/b.sh: curl h"))]);
+    assert_eq!(failing(&before, &after), ["unpinned_packages"]);
+}

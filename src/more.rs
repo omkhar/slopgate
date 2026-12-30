@@ -430,7 +430,7 @@ fn dependencies(file: &Tracked, odd: Option<&[String]>) -> Vec<String> {
     let own = if ACTION_FILE.is_match(&file.name) { own_images(&file.lines) } else { Vec::new() };
     // A step can hold any text, but no end of a line, so none of them is the image of a job.
     let images = images.chain(own).map(|image| image + "\n");
-    found.chain(known.into_iter().flatten()).chain(images).collect()
+    found.chain(known.into_iter().flatten().map(|dep| printable(&dep))).chain(images).collect()
 }
 
 /// Whether copies in this file count. Samples that tests read look alike on purpose.
@@ -491,7 +491,7 @@ impl Found {
             for dep in dependencies(file, odd.as_deref()) {
                 // The end of a line marks a newer item, because an older one can hold any other text.
                 let end = if dep.ends_with('\n') { "\n" } else { "" };
-                let dep = dep.trim_end_matches('\n');
+                let dep = dep.strip_suffix('\n').unwrap_or(&dep);
                 let name =
                     if dep.starts_with("action:") { String::new() } else { format!("{}: ", printable(&file.name)) };
                 let key = format!("{name}{}{end}", printable(dep));
