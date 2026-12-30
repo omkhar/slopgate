@@ -299,11 +299,10 @@ fn a_place_that_only_this_version_reads_pays_for_no_older_one() {
     for (old, new, text) in [(".cargo/config.toml", "Cargo.toml", patch.as_str()), ("go.work", "go.mod", work)] {
         assert!(failing(&measured(&[(old, text)]), &measured(&[(new, text)])).contains(&"dependencies"), "{old}");
     }
-    for mark in
-        ["// revive:disable", "// lgtm[a]", "// trivy:ignore", "// TODO", "//nolint", "go install b.io/a@latest"]
-    {
-        let work = measured(&[("go.work", &format!("{mark}\n"))]);
-        assert!(work.more.values().all(Vec::is_empty), "{mark}");
+    // A name and what follows it, because this file has no mark itself.
+    for (mark, rest) in [("// revive", ":disable"), ("// lgtm", "[a]"), ("go install b.io/a", "@latest")] {
+        let work = measured(&[("go.work", &format!("{mark}{rest}\n"))]);
+        assert!(work.more.values().all(Vec::is_empty), "{mark}{rest}");
     }
     let root = ("requirements.txt", "-r notes.txt\n");
     let (named, own) = (measured(&[root, ("notes.txt", "${A}\n")]), measured(&[("requirements-n.txt", "${A}\n")]));

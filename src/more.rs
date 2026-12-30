@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use crate::{
-    CHECKOUT, GATE_ACTION, GITHUB, Item, Kind, LATER, Measured, SECURITY_SUPPRESSION, SKIP, SOURCE, SUPPRESSION, TEST,
-    TODO, TOO_MUCH, Tracked,
+    CHECKOUT, GATE_ACTION, GITHUB, Item, Kind, LATER, Measured, SECURITY_SUPPRESSION, SKIP, SOURCE, SUPPRESSION, TODO,
+    TOO_MUCH, Tracked,
     budget::Budget,
     can_run, copies, digest, hash, hollow, idle, is_code, lint_config, manifest,
     piece::{LIMIT, cost},
@@ -537,7 +537,7 @@ impl Found {
             pins.extend(new);
         }
         // A mark in a `go.work` turns nothing off, and it would pay for one in code.
-        if manifest::is_late(&file.name) && !TEST.is_match(&file.name) {
+        if manifest::is_late(&file.name) && !crate::TEST.is_match(&file.name) {
             return Some(());
         }
         let known = if late { Vec::new() } else { lint_config(&file.name, lines, false) };
