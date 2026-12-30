@@ -9,7 +9,10 @@ pattern!(
     r#">\(|(?:&>|>&|[$<]\((?:[^()]|\([^()]*\))*(?:\)|$)|[^\s"'\\|&;()`]|\\.|"(?:[^"\\]|\\.)*(?:"|$)|'[^']*(?:'|$))+|[|&;()`]+"#
 );
 // What can stand before a program, and an option of it that takes the next word.
-pattern!(BEFORE, r"^(?:-.*|run:|RUN|if|then|else|do|!|\{|\w+=.*|sudo|env|timeout|nice|nohup|exec|command|\d.*)$");
+pattern!(
+    BEFORE,
+    r"^(?:-.*|run:|RUN|if|elif|while|until|then|else|do|time|!|\{|\w+=.*|sudo|env|timeout|nice|nohup|exec|command|\d.*)$"
+);
 pattern!(TAKES_NEXT, r"^-(?:[ugpChTUrt]|-(?:user|group|host|prompt|chdir|unset))$");
 pattern!(READS, r"^(?:[\w./]*/)?(?:(?:ba|z|da|k)?sh|python[\d.]*|perl|node|ruby|php)$");
 // A file that is no program by its name. It counts when some file got the mode of a program.
@@ -22,12 +25,17 @@ pattern!(
     CALLS,
     r"(?:^|[^\w=])$|(?:^|\W)(?:if|elif|while|until|then|else|do|time|system|[Pp]open|exec\w*|spawn\w*|run|call|check_\w+)$"
 );
+// What only speaks of a check or leaves it out: the name of a step, a text for the user, an option and a comment.
+pattern!(
+    SPEAKS,
+    r#"(?i)^\s*(?:-\s+)?name:\s.*|\b(echo|printf)(?:\s+(?:"(?:[^"`$\\]|\$[^("]|\\.)*"|'[^']*'))+|--(?:no|skip)-verif[\w-]*|\b\w*verif\w*=["']?(?:false|no|0)\b["']?|\s#\s[^"'`]*$"#
+);
 // What a download can go through and still be a script.
 pattern!(FILTER, r"^(?:tee|cat|sed|tr|base64|gunzip|gzip|zcat|unxz|xz|bunzip2|bzip2|zstd)$");
 pattern!(SAVES, r"^(--output(?:-document)?(?:=|$)|-[a-zA-Z]*[oO]|>>?)(.*)$");
 // Any other mode that can make a program, of files with any names.
 pattern!(ANY_MODE, r"[+=][^,]*[xXugo]");
-pattern!(MODE, r"^(?:[augo]*\+[rw]*x|(?:-m|--mode=)?[0-7]*[1357][0-7]*)$");
+pattern!(MODE, r"^(?:[augo]*\+[rw]*x|(?:-[a-zA-Z]*m|--mode=)?[0-7]*[1357][0-7]*)$");
 // An address that stays the same or is on this machine, and one that does not. With a variable, only the second can tell.
 pattern!(FIXED, r"\d\.\d|20\d\d-?\d\d-?\d\d|[0-9a-f]{40}|/releases/download/[a-z]?\d+/|//localhost\b");
 pattern!(NEWEST, r"^[^$]*$|\blatest\b|/(?:main|master|HEAD|stable)/|\$\((?:curl|wget)\s");
@@ -96,6 +104,11 @@ fn download<'a>(name: &str, rest: &'a [String]) -> Option<(&'a str, &'a str)> {
     let file = saves.filter(|_| !remote).and_then(|(at, hit)| {
         if hit[2].is_empty() { rest.get(at + 1).map(String::as_str) } else { hit.get(2).map(|file| file.as_str()) }
     });
+    // The shell takes away the output that goes to `-`.
+    let to = rest.iter().position(|word| word.starts_with('>') && !word.starts_with(">&"));
+    let to = to.map(|at| (rest[at].trim_start_matches('>'), rest.get(at + 1)));
+    let to = to.and_then(|(to, next)| if to.is_empty() { next.map(String::as_str) } else { Some(to) });
+    let file = if file == Some("-") { to.or(file) } else { file };
     let others = rest.iter().rev().map(String::as_str).filter(|word| !word.starts_with('-') && Some(*word) != file);
     let from = others.max_by_key(|word| (word.contains("://"), word.contains('$'), word.contains('.')))?;
     Some((from, if remote { from.rsplit('/').next()? } else { file.unwrap_or("-") }))
@@ -120,6 +133,7 @@ pub(crate) fn read(files: &mut Files, number: usize, line: &str, known: &[String
     let runs = |line: usize, from: &str| (line, format!("a download that runs: {from}\n"));
     let old = files.extract_if(|_, (start, ..)| line.is_empty() || *start + 10 < number);
     let mut found: Vec<_> = old.filter(|(_, file)| file.2).map(|(_, (line, from, ..))| runs(line, &from)).collect();
+    let line = &SPEAKS.replace_all(line, "$1");
     if VERIFIES.is_match(line) {
         files.clear();
     }

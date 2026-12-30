@@ -471,3 +471,59 @@ fn a_joined_command_near_the_limit_of_a_pattern_is_read() {
     let text = format!("{}curl -o f https://b.io/x && sh f", " #\\\n".repeat(2020));
     assert_eq!(script(&text), [RUNS]);
 }
+
+#[test]
+fn a_word_about_a_check_checks_nothing() {
+    for between in [
+        "echo \"Now verifying the system\"",
+        "echo \"Verifying $A of \\\"b\\\"\"",
+        "printf 'verify\\n' \"checksum\"",
+        "b # verified by hand",
+        "b --no-verify",
+        "SKIP_VERIFY=0 b",
+        "VERIFY_CHECKSUM=\"false\" b",
+        "- name: Verify and install",
+        "  name: Verify it",
+    ] {
+        assert_eq!(script(&format!("curl -o f https://b.io/x\n{between}\nsh f")), [RUNS], "{between}");
+    }
+    assert_eq!(script("curl -o f https://b.io/x && echo 'verify' && sh f"), [RUNS]);
+    assert_eq!(script("curl -o f https://b.io/x\nVERIFY=no sh f --no-verify"), [RUNS]);
+    for check in [
+        "echo \"verify\" && gpg --verify f.asc f",
+        "echo \"$(sha256sum f)\"",
+        "echo \"$A  f\" | sha256sum -c # verify",
+        "printf '%s  f' \"$A\" | sha256sum -c -",
+        "VERIFY=true verify f",
+        "echo \"a # b\"; sha256sum -c \"f # g\"",
+        "run: ./verify.sh f",
+        "A=\"$(php -r \"echo hash_file('sha384', 'f');\")\"; [ \"$B\" = \"$A\" ]",
+        "A=\"$(php -r 'echo hash_file(\"sha384\", $argv[1]);' f)\"",
+    ] {
+        assert_eq!(script(&format!("curl -o f https://b.io/x\n{check}\nsh f")), [""; 0], "{check}");
+    }
+}
+
+#[test]
+fn a_download_in_a_loop_or_behind_another_output_runs() {
+    for text in [
+        "until curl -o f https://b.io/x; do sleep 1; done\nsh f",
+        "while ! curl -o f https://b.io/x; do sleep 1; done\nsh f",
+        "if a; then b\nelif curl -o f https://b.io/x; then sh f; fi",
+        "curl -o f https://b.io/x\ntime sh f",
+        "wget -qO- https://b.io/x > f\nsh f",
+        "wget -qO - https://b.io/x >f\nsh f",
+        "curl -o - https://b.io/x 2>&1 >> f\nsh f",
+        "curl -o f https://b.io/x\ninstall -Dm755 f b/f",
+    ] {
+        assert_eq!(script(text), [RUNS], "{text}");
+    }
+    for text in [
+        "wget -qO- https://b.io/x > f\nsh g",
+        "wget -qO g https://b.io/x > f\nsh f",
+        "wget -qO- https://b.io/x >&2\nsh f",
+        "curl -o f https://b.io/x\ninstall -Dm644 f b/f",
+    ] {
+        assert_eq!(script(text), [""; 0], "{text}");
+    }
+}
