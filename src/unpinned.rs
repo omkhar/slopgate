@@ -217,7 +217,7 @@ fn on_line(line: &str, shell: bool) -> Vec<String> {
     found.extend(MORE_TAKEN.find_iter(line).map(|hit| format!("{}\n", hit.as_str())));
     found.extend(PIPED.find_iter(line).map(|hit| hit.as_str().to_owned()));
     found.extend(piped(line));
-    found.extend(INVOKED.find_iter(line).chain(INVOKES.find_iter(line)).map(|hit| hit.as_str().to_owned()));
+    found.extend(INVOKED.find_iter(line).chain(INVOKES.find_iter(line)).map(|hit| format!("{}\n", hit.as_str())));
     for hit in INSTALL.captures_iter(line) {
         let words = &hit[7];
         let npx = hit.get(4).is_some();
@@ -266,7 +266,7 @@ fn in_text(line: &str, known: &[String]) -> Vec<String> {
     text = EXPRESSION.replace_all(&text, "$$0").into_owned().into();
     if !value.is_empty() {
         // Elsewhere an escape belongs to the program that gets it, which often only prints it.
-        text = unescaped(&text).replace("\\t", " ").into();
+        text = unescaped(&text).replace("\\t", " ").replace("\\\"", "\"").into();
     }
     if matches!(value, "{" | "[") {
         text = text.replace(", ", " ").replace('}', " ").into();
@@ -275,6 +275,7 @@ fn in_text(line: &str, known: &[String]) -> Vec<String> {
         return Vec::new();
     }
     let lines = text.split(if value.is_empty() { "\n" } else { "\\n" });
+    let known: Vec<String> = known.iter().map(|package| package.replace("\\\"", "\"")).collect();
     let found = lines.flat_map(|line| on_line(line, true)).filter(|package| !known.contains(package));
     found.map(|package| format!("{package} in a text\n")).collect()
 }

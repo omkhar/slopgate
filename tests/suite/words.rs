@@ -239,3 +239,11 @@ fn a_copy_that_tee_writes_is_a_download() {
     assert_eq!(script("curl https://b.io/1.2/x | tee f\nsh f"), [""; 0]);
     assert_eq!(script("curl https://b.io/x | tee f\necho a | tee g\nsh g"), [""; 0]);
 }
+
+#[test]
+fn a_name_like_a_command_of_powershell_pays_for_no_package() {
+    let base = measured(&[("a.sh", "true iex-irm\ntrue iex-irm\n")]);
+    assert_eq!(failing(&base, &measured(&[("a.sh", "pip install iex-irm\n")])), ["unpinned_packages"]);
+    let base = measured(&[("a.sh", "true iex.io/irm@main\ntrue iex.io/irm@main\n")]);
+    assert_eq!(failing(&base, &measured(&[("a.sh", "go run iex.io/irm@main\n")])), ["unpinned_packages"]);
+}
