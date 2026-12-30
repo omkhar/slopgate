@@ -80,6 +80,8 @@ fn a_download_that_somebody_looks_at_or_with_a_version_asks_nothing() {
         "gpg --verify f.asc f",
         "gh attestation verify f --owner b",
         "openssl dgst -sha256 -signature f.sig f",
+        "openssl sha256 f",
+        "check_sha256 f",
         "minisign -Vm f",
         "verify_checksum f",
         "./hack/compare-chksum.sh f",
@@ -98,6 +100,8 @@ fn a_download_that_somebody_looks_at_or_with_a_version_asks_nothing() {
         "https://b.io/$V/x",
         "\"$URL\"",
         "http://localhost:80/x",
+        "https://github.com/a/b/releases/download/v3/f",
+        "https://github.com/a/b/releases/download/r12/f",
         &format!("https://b.io/{commit}/x"),
     ] {
         assert_eq!(script(&format!("curl --retry 5 -o f {from}\nsh f")), [""; 0], "{from}");
@@ -187,6 +191,7 @@ fn a_package_from_an_address_without_a_version_counts() {
         "git+https://b.io/a/b@v1",
         "git+https://b.io/a/b@$COMMIT",
         "git+file:///a/b",
+        "http://localhost/a.whl",
         "https://b.io/a-1.2-py3-none-any.whl",
         "https://b.io/$V/a.whl",
         "--index-url https://b.io/a.zip b==1",

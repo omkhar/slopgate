@@ -79,6 +79,9 @@ pattern!(FETCHES, r"@(?:latest|main|master|HEAD)|curl|wget|pip|uv|np[mx]|bunx|ya
 // An expression that is only a text.
 pattern!(LITERAL, r"\$\{\{\s*'([^']*)'\s*\}\}");
 
+// A value in which YAML reads an escape, or a comma as an end.
+pattern!(VALUE, r#"^\s*(?:-\s+)*(?:["']?[\w-]+["']?\s*:\s*(?:[&!]\S*\s+)*)?(["\[{])"#);
+
 // A command in quotes, as YAML allows.
 pattern!(QUOTED, r#"^[-\s{]*run:\s+(?:"((?:[^"\\]|\\.)*)"|'((?:[^']|'')*)')[\s},]*$"#);
 
@@ -236,7 +239,9 @@ fn on_line(line: &str, shell: bool) -> Vec<String> {
             let own = matches!(word, "pip" | "setuptools" | "wheel");
             let path = word.starts_with('.') || word.contains('/') && !word.starts_with('@');
             let file = hit.get(1).is_some() && (word.ends_with(".whl") || word.ends_with(".tar.gz"));
-            if NAME.is_match(word) && !file && !word.contains("==") && !own && !path || ADDRESS.is_match(word) {
+            if NAME.is_match(word) && !file && !word.contains("==") && !own && !path
+                || ADDRESS.is_match(word) && !word.contains("//localhost")
+            {
                 found.push(word.to_owned());
             }
             if runs {
@@ -253,17 +258,24 @@ fn in_text(line: &str, known: &[String]) -> Vec<String> {
         // To read it again would take as long. So each edit of the line is another item.
         return vec![format!("many commands in a line {}\n", digest(line))];
     }
-    // Only these two can make a word that the line does not have.
-    if !line.contains('\\') && !line.contains("${{") && !FETCHES.is_match(line) {
+    let value = VALUE.captures(line).and_then(|hit| hit.get(1)).map_or("", |start| start.as_str());
+    let mut text = LITERAL.replace_all(line, "$1");
+    if value.is_empty() && text == line {
         return Vec::new();
     }
-    let text = LITERAL.replace_all(line, "$1");
-    let text = unescaped(&EXPRESSION.replace_all(&text, "$$0")).into_owned();
+    text = EXPRESSION.replace_all(&text, "$$0").into_owned().into();
+    if !value.is_empty() {
+        // Elsewhere an escape belongs to the program that gets it, which often only prints it.
+        text = unescaped(&text).replace("\\t", " ").into();
+    }
+    if matches!(value, "{" | "[") {
+        text = text.replace(", ", " ").replace('}', " ").into();
+    }
     if !FETCHES.is_match(&text) {
         return Vec::new();
     }
-    let text = text.replace("\\t", " ").replace(", ", " ").replace('}', " ");
-    let found = text.split("\\n").flat_map(|line| on_line(line, true)).filter(|package| !known.contains(package));
+    let lines = text.split(if value.is_empty() { "\n" } else { "\\n" });
+    let found = lines.flat_map(|line| on_line(line, true)).filter(|package| !known.contains(package));
     found.map(|package| format!("{package} in a text\n")).collect()
 }
 

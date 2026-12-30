@@ -582,10 +582,10 @@ fn the_version_of_the_gate_goes_only_up_and_is_the_one_that_runs() {
 fn the_base_holds_a_pointer_of_git_lfs_as_the_checkout_does() {
     let pointer = format!("version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize 9\n", "a".repeat(64));
     let repo = Repo::new(&[("run.sh", &pointer)]);
-    // A stand-in for the filter of Git LFS, which gets the text unless the variable is set.
+    // A stand-in for the filter of Git LFS, under another name because a real one can be installed. It gets the text unless the variable is set.
     let filter = r#"test "$GIT_LFS_SKIP_SMUDGE" = 1 && exec cat; cat >/dev/null; echo echo"#;
-    repo.git(&["config", "filter.lfs.smudge", &repo.script("smudge", filter).display().to_string()]);
-    repo.write(".git/info/attributes", "*.sh filter=lfs\n");
+    repo.git(&["config", "filter.stub.smudge", &repo.script("smudge", filter).display().to_string()]);
+    repo.write(".git/info/attributes", "*.sh filter=stub\n");
     repo.commit(&[("README.md", "x\n")], "docs");
     let out = repo.ci(&repo.base_sha, "pull_request");
     assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));

@@ -68,7 +68,7 @@ pattern!(
 pattern!(FROM, r"(?i)^\s*(?:from\s+(?:--\S+\s+)*(\S+)(?:\s+as\s+(\S+))?|copy\s.*?--from=(\S+))");
 // A line without quotes that sets a registry of npm or has an address, and one that sets the usual registry.
 pattern!(REGISTRY, r"(?i)registry\w*\s*[=:]\s*\S|://");
-pattern!(USUAL, r"https://registry\.(?:npmjs\.org|yarnpkg\.com)/?$");
+pattern!(USUAL, r"https://registry\.(?:npmjs\.org|yarnpkg\.com)/?:?$");
 re!(SEPARATORS, r"[-_.]+");
 
 const NPM_KEYS: [&str; 4] = ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"];

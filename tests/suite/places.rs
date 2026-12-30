@@ -52,6 +52,7 @@ fn another_registry_of_npm_counts() {
         (".npmrc", "registry=https://b.io/\n", "registry=\"https://b.io/\" \nengine-strict=true\n"),
         (".yarnrc.yml", "yarnPath: .yarn/releases/yarn-4.1.0.cjs\n", "yarnPath: .yarn/releases/yarn-4.2.0.cjs\n"),
         (".yarnrc.yml", "", "npmRegistryServer: \"https://registry.yarnpkg.com\"\n"),
+        (".yarnrc.yml", "", "npmRegistries:\n  \"https://registry.npmjs.org\":\n    npmAlwaysAuth: true\n"),
         (".yarnrc.yml", "spec: \"https://b.io/v/1.0.0/a.js\"\n", "spec: \"https://b.io/v/1.1.0/a.js\"\n"),
         ("tests/.npmrc", "", "registry=https://b.io/\n"),
         ("a.yml", "", "registry: https://b.io/\n"),

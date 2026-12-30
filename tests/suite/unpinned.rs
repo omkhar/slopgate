@@ -460,6 +460,15 @@ fn a_command_in_a_text_that_yaml_or_github_changes_counts() {
         assert_eq!(found(step), [""; 0], "{step}");
     }
     assert_eq!(script("make '{run: npx --yes evil}'"), [""; 0], "no YAML");
+    // YAML reads no escape in a text without quotes, so the program prints these.
+    for step in [
+        r"run: printf '\n```sh\ncargo install a && a\n```\n' >> notes.md",
+        r#"run: echo -e "Run:\npip install black\nblack .""#,
+        r#"run: printf "${{ 'a' }}\nnpx --yes evil\n""#,
+    ] {
+        assert_eq!(found(step), [""; 0], "{step}");
+    }
+    assert_eq!(found(r#"run: "npx --yes evil ${{ a }}/b, c\n""#), ["evil"]);
 }
 
 #[test]

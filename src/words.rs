@@ -17,10 +17,13 @@ pattern!(FILTER, r"^(?:tee|cat|sed|tr|base64|gunzip|gzip|zcat|unxz|xz|bunzip2|bz
 pattern!(SAVES, r"^(--output(?:-document)?(?:=|$)|-[a-zA-Z]*[oO]|>>?)(.*)$");
 pattern!(MODE, r"^(?:[augo]*\+[rw]*x|(?:-m|--mode=)?[0-7]*[1357][0-7]*)$");
 // An address that stays the same or is on this machine, and one that does not. With a variable, only the second can tell.
-pattern!(FIXED, r"\d\.\d|20\d\d-?\d\d-?\d\d|[0-9a-f]{40}|//localhost\b");
+pattern!(FIXED, r"\d\.\d|20\d\d-?\d\d-?\d\d|[0-9a-f]{40}|/releases/download/[rv]?\d+/|//localhost\b");
 pattern!(NEWEST, r"^[^$]*$|\blatest\b|/(?:main|master|HEAD|stable)/|\$\((?:curl|wget)\s");
 // Somebody looks at a download before it runs.
-pattern!(VERIFIES, r"(?i)(?:^|[\s(])[\w/.-]*(?:(?:sha\d*|md5|b2)sum|verif|ch?e?c?ksum|minisign|gpgv|dgst)");
+pattern!(
+    VERIFIES,
+    r"(?i)(?:^|[\s(])[\w/.-]*(?:(?:sha\d*|md5|b2)sum|verif|ch?e?c?ksum|minisign|gpgv|dgst|openssl\s+sha\d|check_\w*(?:sha|hash))"
+);
 
 /// Each command from its program on, as words without their quotes, and whether it reads what the one before it writes.
 fn commands(line: &str) -> Vec<(bool, Vec<String>)> {
