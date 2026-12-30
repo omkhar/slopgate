@@ -63,6 +63,7 @@ Each external action is pinned in `.github/actions/`, not in a workflow file.
 The [auto-merge workflow](.github/workflows/dependabot-auto-merge.yml) can then merge a passing update with the token of the job, and no stored key.
 It merges only a pull request that has nothing but signed Dependabot commits, and it starts `CI` and `zizmor` on `main` afterwards.
 It waits 20 minutes for the required check. If the check passes later, run the job again.
+It deletes the merged branch, because GitHub does not do that for this token.
 
 ## Use it in a repository
 
