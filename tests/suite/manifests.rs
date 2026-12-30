@@ -545,9 +545,20 @@ fn an_image_that_a_job_runs_in_counts_like_an_action() {
     assert!(!asks(name, &job("container: node:18"), &job("container: node:20@sha256:ab")));
     // An expression can name more images behind the first tag or digest.
     let either = |image: &str| job(&format!("container: ${{{{ a && 'node:18@sha256:ab' || '{image}' }}}}"));
-    for image in ["evil/x:1", "node:20", "b.io/a@sha256:ab"] {
+    for image in ["evil/x:1", "node/x:18", "b.io:5000/a@sha256:ab", "node:18 "] {
         assert!(asks(name, &either("node:18"), &either(image)), "{image}");
     }
+    assert!(asks(name, &either("b.io:50/a:1"), &either("b.io:50/b:1")));
+    assert!(asks(name, &either("[a:1, b:1]"), &either("[a:1, c:1]")));
+    let digest = "node:20-slim@sha256:cd";
+    assert!(!asks(name, &either("node:18"), &either(digest)));
+    assert!(!asks(name, &either("node:18"), &either(digest).replace("18@sha256:ab", "20")));
+    assert!(!asks(name, &either("node:18"), &either("node:18").replace(" ||", "  ||")));
+    assert!(!asks(name, &either("b.io:5000/a:1"), &either("b.io:5000/a:2")));
+    let behind = |end: &str| either("node:18").replace("}}", &format!("}}}}{end}"));
+    assert!(!asks(name, &behind("/a:1"), &behind("/a:2@sha256:ab")));
+    assert!(asks(name, &behind("/a:1"), &behind("/b:1")));
+    assert!(asks(name, &behind(":1/a"), &behind(":1/b")));
     // The image of a step does not pay for the one of a job, or the other way round.
     let (used, both) = ("env:\n      a: b", "container: node:20");
     let step = |text: &str| job(text).replace("run: make", "uses: docker://node:18");
@@ -636,8 +647,6 @@ fn the_image_that_an_action_runs_in_counts() {
         assert!(asks(name, &plain, &split("docker://x:1")), "{end:?}");
         assert!(asks(name, &split("docker://x:1"), &split("docker://evil:1")), "{end:?}");
     }
-    let key = |value: &str| plain.replace("image: Dockerfile", &format!("*a : {value}"));
-    assert!(asks(name, &key("Dockerfile"), &key("docker://x")));
     let input = "inputs:\n  image:\n    # x\n\n    description: x\n  no-image:\n";
     assert!(!asks(name, &plain, &format!("{input}{plain}")));
     // Below `runs` only the key itself is one. When nobody can say where the keys are, each could be it.

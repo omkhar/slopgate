@@ -45,15 +45,17 @@ pattern!(
     r#"(?:^["']?container|(?:^|[{,]\s*)["']?(image))["']?\s*:\s*(?:[&!]\S*\s+)*((?:\$\{\{[^{}]*\}\}|[^\s{},])*)"#
 );
 // The key of an image, or one that can be it, in a form that `IMAGE` does not read.
-pattern!(ODD_IMAGE, r#"(?:^|[{,]\s*)(?:\?(?:\s|$)|(?:[&!]\S*\s+)+["']?image["']?\s*:)"#);
+pattern!(ODD_IMAGE, r#"(?:^|[{,]\s*)(?:\?(?:\s|$)|\*\S+\s*:|(?:[&!]\S*\s+)+["']?image["']?\s*:)"#);
+// The tag and the digest of an image that is a text in an expression, or that ends in one.
+pattern!(REVISION, r"('(?:[\w.-]+(?::\d+)?/)?[\w./-]+|\}\}[\w./-]*)(?::[\w.-]+)?(?:@\w+:\w+)?('|$)");
 /// No honest line names so many images.
 const MANY: usize = 50;
 pattern!(ACTION_FILE, r"(?:^|/)action\.ya?ml$");
 // A part of a container or of the services that stands elsewhere.
-pattern!(ALIAS, r"(?:^|[:{,\[]\s*)\*[^\s*]");
+pattern!(ALIAS, r#"[:{,\[]\s*\*[^\s*]"#);
 // The image of an action, and one that can be read: a file, or the address of an image.
 pattern!(RUNS, r#"^["']?runs["']?\s*:"#);
-pattern!(IMAGE_KEY, r#"^[?*]|image["']?\s*:"#);
+pattern!(IMAGE_KEY, r#"^\?|image["']?\s*:"#);
 pattern!(READ, r#"^["']?image["']?\s*:\s+["']?(?:docker://[\w./:@-]+|[\w./-]+)["']?(?:\s+#.*)?$"#);
 // A key whose value is not in its line.
 pattern!(BARE, r#"^["']?[\w-]+["']?\s*:\s*(?:[&!]\S*(?:\s+|$))*(?:#.*)?$"#);
@@ -62,7 +64,6 @@ pattern!(MATRIX_NAME, r#"^["']?\$\{\{ *matrix\.[\w.-]+ *\}\}["']?$"#);
 pattern!(EXPRESSION, r"\$\{\{(?:'[^']*'|[^'}]|\}[^}])*(?:\}\}|$)");
 // The files in which GitHub reads a version and a runner. Any other file of the gate is compared as it is.
 pattern!(GITHUB_READS, r"^\.github/(workflows/[^/]+|actions/(.+/)?action)\.ya?ml$");
-
 pattern!(WORKFLOW, r"^\.github/workflows/[^/]+\.ya?ml$");
 
 /// The text with each character that an escape names.
@@ -147,6 +148,8 @@ struct Job {
     /// Whether an image is not in its line, and whether it can stand outside of the job.
     unread: bool,
     outside: bool,
+    /// Whether a key is not plain, and whether it is an alias.
+    odd: Option<bool>,
     /// Whether nobody can say which lines are the keys.
     unsure: bool,
     text: DefaultHasher,
@@ -178,9 +181,10 @@ fn images_in(key: &str) -> Option<Vec<String>> {
         let tag = name.rfind('/').unwrap_or(0);
         let end = name[tag..].find(':').map_or(name.len(), |at| tag + at);
         found.push(format!("action:docker://{} of a job", &name[..end]));
-        // A cut in an expression leaves out an image that it can name.
+        // A cut in an expression leaves out an image that it can name. No older item has a quote there and no blank.
         if name[..end].matches("${{").count() > name[..end].matches("}}").count() {
-            found.push(format!("action:docker://{image} of a job, with the whole expression"));
+            let image = REVISION.replace_all(image, "$1$2").replace(|c: char| c.is_whitespace() || c.is_control(), "");
+            found.push(format!("action:\"docker://{image}\""));
         }
     }
     Some(found)
@@ -215,10 +219,7 @@ fn jobs(text: &[String]) -> Option<Vec<Job>> {
         if column == 0 {
             // Such a line can hold a whole job, or a key that is not written out.
             let here = JOBS.is_match(&key);
-            if key.starts_with(['{', '?', '*', '&', '!']) || (here && IN_ONE_LINE.is_match(&key)) {
-                return None;
-            }
-            if here && inside {
+            if key.starts_with(['{', '?', '*', '&', '!']) || (here && (inside || IN_ONE_LINE.is_match(&key))) {
                 return None;
             }
             inside |= here;
@@ -253,7 +254,7 @@ fn jobs(text: &[String]) -> Option<Vec<Job>> {
                 let images = images_in(&key);
                 job.outside |= ALIAS.is_match(&key);
                 job.unread |= job.outside || images.is_none() || (bare && !PLAIN_KEY.is_match(&key));
-                job.unread |= ODD_IMAGE.is_match(&key);
+                job.odd = job.odd.max(ODD_IMAGE.is_match(&key).then(|| key.contains('*')));
                 // A container and a service can be only an image.
                 let whole = top && services.is_some();
                 if !top && services == Some(usize::MAX) {
@@ -416,12 +417,13 @@ fn dependencies(file: &Tracked, odd: Option<&[String]>) -> Vec<String> {
     let known = odd.map(|lines| manifest::dependencies(&file.name, lines));
     // `gate` compares a workflow without known jobs as a whole. It reads no images, so none of them changes what it finds.
     let jobs = WORKFLOW.is_match(&file.name).then(|| jobs(&file.lines)).flatten().unwrap_or_default();
-    let whole = if jobs.iter().any(|job| job.outside) { hash(&file.lines) } else { 0 };
+    let whole = if jobs.is_empty() { 0 } else { hash(&file.lines) };
     let images = jobs.into_iter().flat_map(|job| {
-        let text = hash((job.text.finish(), if job.outside { whole } else { 0 }));
-        let unread =
-            job.unread.then(|| format!("action:an image of the job {} is not in its line {text:016x}", job.id));
-        job.images.into_iter().chain(unread)
+        let text = |far| hash((job.text.finish(), if far { whole } else { 0 }));
+        let unread = job.unread.then(|| (job.id, text(job.outside)));
+        let unread = unread.map(|(id, text)| format!("action:an image of the job {id} is not in its line {text:016x}"));
+        let odd = job.odd.map(|far| format!("action:\"a-key-near-an-image-of-a-job-is-not-plain-{:016x}\"", text(far)));
+        job.images.into_iter().chain(unread).chain(odd)
     });
     // The image that an action itself runs in.
     let own = if ACTION_FILE.is_match(&file.name) { own_images(&file.lines) } else { Vec::new() };
