@@ -329,6 +329,38 @@ fn another_source_of_a_known_package_counts() {
         ("requirements.txt", pip(""), pip("--index-url https://b.io/simple")),
         ("requirements.txt", pip(""), pip("--extra-index-url=https://b.io/simple")),
         ("requirements.txt", pip("-i https://b.io/simple"), pip("-ihttps://c.io/simple")),
+        ("requirements.txt", pip(""), pip("--index-url \"https://b.io/simple\"")),
+        ("requirements.txt", pip(""), pip("--index-url='https://b.io/simple'")),
+        ("requirements.txt", pip(""), pip("--index-url ht\"tps://b.io/simple\"")),
+        ("requirements.txt", pip(""), pip("--pre --index-url https://b.io/simple")),
+        ("requirements.txt", pip("-i https://b.io/a"), pip("-i https://b.io/a -f https://c.io/a")),
+        ("requirements.txt", pip("-i \"https://b.io/a\""), pip("-i https://b.io/a")),
+        ("requirements.txt", pip("# -i https://b.io/a"), pip("-i https://b.io/a")),
+        ("requirements.txt", pip("--pre # -i https://b.io/a"), pip("--pre -i https://b.io/a")),
+        ("requirements.txt", pip("a @ https://b.io/b/a.git@v1"), pip("a @ https://b.io/b/a.git@/../../c/a")),
+        ("requirements.txt", pip("a @ https://b.io/b/a@v1"), pip("a @ https://b.io/b/a@%2e%2e")),
+        // A program can go up from a revision, and a name can hold the text of another item.
+        ("Cargo.toml", crates("{ git = \"https://b.io/b/a\" }"), crates("{ git = \"https://b.io/b/a@/../../c/a\" }")),
+        ("Cargo.toml", crates("{ git = \"https://b.io/b/a\" }"), crates("{ git = \"https://b.io/b/a@/%2E%2e/c\" }")),
+        ("package.json", npm("https://b.io/b/a/v1.0.0.tgz"), npm("https://b.io/b/a/v1.0.0@/../../../c/a/v1.tgz")),
+        (
+            "package.json",
+            "{\"dependencies\": {\"a\": \"1\", \"b\": \"1\"}}\n".to_owned(),
+            "{\"dependencies\": {\"a\": \"c/a\"}, \"peerDependencies\": {\"a from c/a\": \"*\"}}\n".to_owned(),
+        ),
+        ("package.json", npm("x/ from y/").replace("\"a\"", "\"a from b/\""), npm("b/ from x/ from y/")),
+        (
+            "Cargo.toml",
+            "[dependencies]\n\"a from git b\" = { git = \"c\" }\n".to_owned(),
+            crates("{ git = \"b from git c\" }"),
+        ),
+        // What names no version counts, also a commit, and a name with a blank is not the one with another letter there.
+        ("package.json", npm("https://b.io/b/a/archive/1111111.zip"), npm("https://b.io/b/a/archive/2222222.zip")),
+        ("package.json", npm("b/a").replace("\"a\"", "\"a b\""), npm("b/a").replace("\"a\"", "\"a_b\"")),
+        ("package.json", npm("b/a").replace("\"a\"", "\"a b\""), npm("b/a").replace("\"a\"", r#""a\\_b""#)),
+        ("package.json", npm("b/a@%41"), npm("b/a@%41@1")),
+        ("requirements.txt", pip("a @ https://b.io/a.git@%41"), pip("a @ https://b.io/a.git@%41@1")),
+        ("requirements.txt", pip("-i https://b.io/a"), pip("-i https://b.io/a\"")),
     ] {
         assert!(asks(name, &before, &after), "{before} {after}");
     }
@@ -388,6 +420,8 @@ fn a_known_action_at_another_commit_with_the_old_version_counts() {
         (uses(&["OLD # v1.2.0"]), uses(&["abcdef1 # v1.3.0"])),
         (uses(&["OLD"]), uses(&["OLD", "main"])),
         (uses(&["OLD # v1"]), uses(&["OLD # v1", "NEW"])),
+        (uses(&["OLD # v1.2.0", "v1"]), uses(&["main", "v1"])),
+        (uses(&["OLD", "v1"]), uses(&["v2", "v2", "OLD"])),
     ] {
         assert!(asks(name, &before, &after), "{before} {after}");
     }
@@ -400,6 +434,7 @@ fn a_known_action_at_another_commit_with_the_old_version_counts() {
         (uses(&["OLD # v1.2.0"]), uses(&["NEW # v2"])),
         (uses(&["OLD # v1.2.0 for go 1.20"]), uses(&["NEW # v1.3.0 for go 1.20"])),
         (uses(&["OLD", "v1"]), uses(&["OLD", "v2"])),
+        (uses(&["OLD", "v1", "v1"]), uses(&["OLD", "v2"])),
         (uses(&["OLD # v1.2.0"]), uses(&["OLD"])),
         (uses(&["v1"]), uses(&["NEW # v1"])),
         (uses(&["OLD # v1"]), uses(&["NEW # v2", "NEW"])),
@@ -438,7 +473,6 @@ fn an_image_that_a_job_runs_in_counts_like_an_action() {
         ("container: node:${{ matrix.a }}", "action:node"),
         ("container: ${{ matrix.a }}", "action:${{ matrix.a }}"),
         ("services:\n      db:\n        image: postgres:16\n      b: {image: redis}", "action:postgres action:redis"),
-        ("services: {a: {image: redis:7}, b: {image: postgres}}", "action:postgres action:redis"),
         ("env:\n      image: node\n      container: node", ""),
         ("container:\n      options: --name image", ""),
     ] {
@@ -453,7 +487,14 @@ fn an_image_that_a_job_runs_in_counts_like_an_action() {
     let step = |text: &str| job(text).replace("run: make", "uses: docker://node:18");
     assert!(asks(name, &step(used), &step(both)));
     assert!(asks(name, &job(both), &step(both)));
-    // An image that is not in its line, or stands elsewhere: then each edit of the job counts.
+    // A service in the line of another key can be only an image, so such a line counts as a whole.
+    let line = "services: {a: {image: redis:7}, b: {image: postgres}}";
+    assert!(found(line).ends_with(" action:postgres action:redis"));
+    assert!(asks(name, &job("services: {a: {image: x}, b: x}"), &job("services: {a: {image: x}, b: evil/x}")));
+    for text in ["container:\n      volumes:\n        - a", "services: # x\n      a:\n        env:\n          B: c"] {
+        assert_eq!(found(text), "", "{text}");
+    }
+    // An image that is not in its line, or stands elsewhere: then each edit of the job counts, because its matrix can name the image.
     for text in [
         "container: *a",
         "services: *a",
@@ -462,11 +503,21 @@ fn an_image_that_a_job_runs_in_counts_like_an_action() {
         "container: ${{ fromJSON('{}') }}",
         "container:\n      image:\n        node",
         "container:\n      image: >-\n        node",
-        "container:\n      image: \"no\\\n        de\"",
+        "container:\n      image: \"a\\\n        node\"",
+        "container:\n      node",
+        "container: >-\n      node",
+        "container: # x\n\n      # y\n      \"node\"",
+        "container: &a\n      node",
+        "container: {\n      image: node}",
+        "container:\n      ? image\n      : node",
+        "services: {\n      db: node}",
+        "services:\n      db: node",
+        "services:\n      a:\n        image: x\n      db:\n        node",
     ] {
-        let edit = job(text).replace("make", "test");
         assert!(asks(name, &job("env: {}"), &job(text)), "{text}");
-        assert!(asks(name, &job(text), &edit), "{text}");
+        assert!(asks(name, &job(text), &job(text).replace("make", "test")), "{text}");
+        let other = text.replace("node", "evil").replace("*a", "*b").replace("{}", "{ }");
+        assert!(asks(name, &job(text), &job(&other)), "{text}");
         assert_eq!(keys(&measured(&[(name, &job(text))]), "gate_workflow").len(), 0, "{text}");
         // Only an alias can mean a text outside of the job.
         let apart = |text: &str| format!("{}  b:\n    steps: []\n", job(text));
@@ -492,6 +543,52 @@ fn the_image_that_an_action_runs_in_counts() {
     assert!(asks(name, &of("docker://good/x:1"), &of("'docker://evil/x:1'")));
     assert!(!asks(name, &of("docker://good/x:1"), &of("docker://good/x:2")));
     assert!(!asks(name, &plain, &of("other/Dockerfile")));
+    for image in [
+        "\n    docker://x:1",
+        "\n\n    # x\n    docker://x:1",
+        ">-\n    docker://x:1",
+        "&a\n    docker://x:1",
+        "\"docker://\\\n    x:1\"",
+        "*a",
+        "\"docker\\x3a//x:1\"",
+        "DOCKER://x:1",
+    ] {
+        assert!(asks(name, &plain, &of(image)), "{image}");
+        let other = of(image).replace("x:1", "evil:1").replace("*a", "*b");
+        assert!(asks(name, &of(image), &other), "{image}");
+    }
+    assert!(asks(name, &of("\"docker\\x3a//x:1\""), &of("docker://x:1")));
+    let input = "inputs:\n  image:\n    # x\n\n    description: x\n  no-image:\n";
+    assert!(!asks(name, &plain, &format!("{input}{plain}")));
+    // Below `runs` only the key itself is one. When nobody can say where the keys are, each could be it.
+    let steps =
+        "runs:\n  using: composite\n  steps:\n    - run: |\n        image: >\n      with:\n        image: ${{ a }}\n";
+    for text in [steps.to_owned(), format!("inputs:\n  image: *a\n{plain}"), format!("---\n{plain}")] {
+        assert!(!asks(name, &text, &format!("{text}# x\n")), "{text}");
+    }
+    for text in [
+        format!(" {}", steps.replace('\n', "\n ")),
+        format!("{steps}\"r\\x75ns\":\n"),
+        format!("{steps}runs:\n"),
+        " name: \"a\nruns:\n    a: b\"\n runs:\n   using: docker\n   image: >-\n     docker://x\n".to_owned(),
+        "name: \"a\nruns:\n    a: b\n\"\n\"r\\x75ns\":\n  using: docker\n  image: >-\n    docker://x\n".to_owned(),
+        steps.replace("runs:", "runs: {"),
+        plain.replace("image", "? image"),
+        plain.replace("Dockerfile", "DOCKER://x # a:"),
+        plain.replace("Dockerfile", &format!("docker://x # {}:", "image ".repeat(51))),
+        steps.replace("image: >", &format!("image: docker://x # {}", "image ".repeat(51))),
+        plain.replace("Dockerfile", "\"Dockerfile\n"),
+        plain.replace("image", "\"im\\x61ge\""),
+    ] {
+        assert!(asks(name, &text, &format!("{text}# x\n")), "{text}");
+    }
+    // A line with very many images is one item.
+    let line = |count: usize| -> String { (0..count).map(|at| format!(", image: docker://x{at}")).collect() };
+    let count = |images: usize| {
+        let text = format!("runs: {{using: docker{}}}\n", line(images));
+        keys(&measured(&[(name, &text)]), "dependencies").len()
+    };
+    assert_eq!([count(50), count(51)], [51, 1]);
     // The image of a step, which was asked about before, is another item.
     let step = "runs:\n  using: composite\n  steps:\n    - uses: docker://good/x:1\n";
     assert!(asks(name, &of("docker://good/x:1"), step));

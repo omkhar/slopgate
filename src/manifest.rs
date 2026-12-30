@@ -42,6 +42,7 @@ pattern!(
 pattern!(REVISION, r"\.git@[^@]*$|@[^@/]*$");
 // An option with an address: another index, or another list of requirements.
 pattern!(OPTION_ADDRESS, r"^\s*-(?:-[\w-]+|\w)[\s=]*([A-Za-z][\w+.-]*://\S+)");
+pattern!(ANY_OPTION, r"(?:^|\s)-(?:-[\w-]+|\w)[\s=]*([A-Za-z][\w+.-]*://\S+)");
 pattern!(VERSION, r"\d+(?:\.\d+)+[\w.+-]*");
 re!(SEPARATORS, r"[-_.]+");
 
@@ -165,7 +166,24 @@ fn origin(address: &str) -> String {
     let (host, path) = address.split_at(host);
     // `/@scope` is no revision.
     let revision = path.rmatch_indices('@').find(|(at, _)| *at > 0 && !path[..*at].ends_with('/'));
-    format!("{host}{}", VERSION.replace_all(&path[..revision.map_or(path.len(), |(at, _)| at)], "*"))
+    let (path, revision) = path.split_at(revision.map_or(path.len(), |(at, _)| at));
+    format!("{host}{}{}", VERSION.replace_all(path, "*"), climbing(revision))
+}
+
+/// What stands after a package in an address, when it can lead to another one: up from its folder.
+fn climbing(revision: &str) -> String {
+    if revision.contains("..") || revision.contains('%') { format!("# {revision}") } else { String::new() }
+}
+
+/// The name without a blank, so that it cannot hold the text of another item.
+fn word(name: &str) -> String {
+    name.replace('\\', "\\\\").replace(' ', "\\_")
+}
+
+/// The text without the comment at its end.
+pub(crate) fn uncommented(text: &str) -> &str {
+    let comment = text.match_indices('#').find(|(at, _)| text[..*at].ends_with([' ', '\t']));
+    comment.map_or(text, |(at, _)| &text[..at])
 }
 
 /// The packages of npm that do not come from the registry under their own name, also deep in a list of overrides.
@@ -180,7 +198,7 @@ fn npm_sources(name: &str, value: &serde_json::Value, found: &mut BTreeSet<Strin
                     .and_then(|spec| spec.strip_prefix(name))
                     .is_none_or(|rest| !rest.is_empty() && !rest.starts_with('@')) =>
         {
-            found.insert(format!("npm:{name} from {}", origin(spec)));
+            found.insert(format!("npm:{} from {}", word(name), origin(spec)));
         }
         serde_json::Value::Object(of) => of.iter().for_each(|(name, value)| npm_sources(name, value, found)),
         _ => {}
@@ -195,7 +213,7 @@ fn table_sources<'a>(kind: &str, of: impl Iterator<Item = (&'a String, &'a Value
         for value in value.as_array().map_or(std::slice::from_ref(value), Vec::as_slice) {
             for key in SOURCE_KEYS {
                 let source = value.get(key).and_then(Value::as_str);
-                found.extend(source.map(|source| format!("{kind}:{name} from {key} {}", origin(source))));
+                found.extend(source.map(|source| format!("{kind}:{} from {key} {}", word(name), origin(source))));
             }
         }
     }
@@ -306,8 +324,7 @@ pub(crate) fn pins(name: &str, lines: &[String]) -> Vec<Pin> {
         return found;
     }
     for (number, line) in lines.iter().enumerate() {
-        let comment = line.match_indices('#').find(|(at, _)| line[..*at].ends_with([' ', '\t'])).map(|(at, _)| at);
-        let versions = versions(comment.map_or("", |at| &line[at..]));
+        let versions = versions(&line[uncommented(line).len()..]);
         for used in ACTION.captures_iter(line) {
             let (Some(action), end) = (used.get(2), used.get_match().end()) else { continue };
             let Some(reference) = REFERENCE.find(&line[end..]) else { continue };
@@ -339,7 +356,8 @@ pub(crate) fn more(name: &str, lines: &[String]) -> BTreeSet<String> {
             let end = REVISION
                 .find(address)
                 .map_or(address.len(), |found| found.as_str().find('@').unwrap_or(0) + found.start());
-            format!("pip:{}", &address[..end])
+            let (address, revision) = address.split_at(end);
+            format!("pip:{address}{}", climbing(revision).replacen('#', " #", 1))
         })
     };
     match base {
@@ -347,7 +365,18 @@ pub(crate) fn more(name: &str, lines: &[String]) -> BTreeSet<String> {
         "package.json" | "pyproject.toml" | "Cargo.toml" => sources(base, &lines.join("\n")).unwrap_or_default(),
         _ if REQUIREMENTS_FILE.is_match(name) => {
             let option = |line: &String| Some(format!("pip:index {}", origin(&OPTION_ADDRESS.captures(line)?[1])));
-            lines.iter().filter_map(|line| address(line).or_else(|| option(line))).collect()
+            let mut found: BTreeSet<String> =
+                lines.iter().filter_map(|line| address(line).or_else(|| option(line))).collect();
+            // pip reads the options as a shell does. One that no plain line has is another item.
+            for line in lines.iter().filter(|line| !line.starts_with('#') && !ADDRESS.is_match(line)) {
+                let bare = uncommented(line).replace(['"', '\'', '\\'], "");
+                for source in ANY_OPTION.captures_iter(&bare).map(|option| origin(&option[1])) {
+                    if !found.contains(&format!("pip:index {source}")) {
+                        found.insert(format!("pip:other index {source}"));
+                    }
+                }
+            }
+            found
         }
         _ if is_workflow(name, base) => unnamed(lines),
         _ => BTreeSet::new(),

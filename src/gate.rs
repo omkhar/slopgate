@@ -81,8 +81,13 @@ fn moved<'a>(base: &Measured, head: &'a Measured) -> Vec<&'a Item> {
     let majors = named.iter().filter_map(|(action, version)| Some((*action, version.split_once('.')?.0)));
     let majors: HashSet<(&str, &str)> = majors.collect();
     let said: HashSet<&str> = named.iter().map(|(action, _)| *action).collect();
-    let loose = base.pins.iter().filter(|pin| !pin.is_commit);
-    let loose: HashSet<(&str, &str)> = loose.map(|pin| (&*pin.action, &*pin.item.file)).collect();
+    // How much more often each file uses an action without a commit.
+    let mut grown: HashMap<(&str, &str), isize> = HashMap::new();
+    for (side, step) in [(base, -1), (head, 1)] {
+        for pin in side.pins.iter().filter(|pin| !pin.is_commit) {
+            *grown.entry((&*pin.action, &*pin.item.file)).or_default() += step;
+        }
+    }
     // Dependabot leaves a comment as it is that has only the major version.
     let is_old = |pin: &&Pin| {
         let mut full = pin.versions.iter().filter(|version| version.contains('.')).peekable();
@@ -102,7 +107,7 @@ fn moved<'a>(base: &Measured, head: &'a Measured) -> Vec<&'a Item> {
         !known.contains(&at)
             && match pin.is_commit {
                 true => said.contains(at.0) && !new.contains(&at),
-                false => pinned.contains(at.0) && !loose.contains(&(at.0, &*pin.item.file)),
+                false => pinned.contains(at.0) && grown[&(at.0, &*pin.item.file)] > 0,
             }
     };
     head.pins.iter().filter(is_moved).map(|pin| &pin.item).collect()

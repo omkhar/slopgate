@@ -214,14 +214,55 @@ fn an_interpreter_that_reads_a_download_counts() {
         ("| ruby && make", " && make"),
         ("| ruby /dev/stdin", ""),
         ("| /usr/bin/bash", ""),
+        ("| /usr/bin/python\"", "\""),
+        ("2>&1 | ksh", ""),
+        ("&>a | ksh", ""),
+        ("2>&1 | sh", ""),
+        ("|& bash", ""),
+        ("| sudo -u root sh", ""),
+        ("| sudo -E -u root python3", ""),
+        ("| tee f | sh", ""),
+        ("| tee -a f | tee g | sh", ""),
+        ("| timeout 9 sh", ""),
+        ("| timeout -k 5s 1m sh", ""),
+        ("| A= B=/c sh", ""),
+        ("| env A=1 sh", ""),
+        ("| php", ""),
+        ("| python3 '-'", ""),
+        ("| python3 -\"", ""),
+        ("| python3 /dev/stdin' a", " a"),
+        ("| python3 \"/dev/stdin\" a", " a"),
+        ("| python3 \"$A\"", " \"$A\""),
+        ("| python3 \";.py\"", " \";.py\""),
+        ("| python3 '$A.py", " '$A.py"),
+        ("| python3\"$IFS.x\"", "\"$IFS.x\""),
+        ("| python3 \"$DIR/a.py\"", " \"$DIR/a.py\""),
+        ("| python3 -\u{a0}", "\u{a0}"),
+        ("| python3\u{3000}", "\u{3000}"),
     ] {
         let item = format!("{get} {}", line.strip_suffix(end).expect("the line ends so"));
         assert_eq!(script(&format!("{get} {line}")), [item], "{line}");
     }
-    for line in ["python3 -m json.tool", "python3 -c 'print(1)'", "perl -ne print", "node a.js", "ruby -e 1", "nodes"] {
+    for line in [
+        "python3 -m json.tool",
+        "python3 -c 'print(1)'",
+        "perl -ne print",
+        "node a.js",
+        "ruby -e 1",
+        "nodes",
+        "tee f",
+        "timeout 9 jq .",
+        "A=1 jq .",
+        "php -r 1",
+        "tee f; sh",
+        "sudo -u root jq .",
+    ] {
         assert_eq!(script(&format!("{get} | {line}")), [""; 0], "{line}");
     }
     assert_eq!(script("echo a | python3"), [""; 0]);
+    // The first download is the one that runs, whatever `tee` calls its file.
+    let line = "curl https://b.io/x | tee curl https://a.io/x | sh";
+    assert_eq!(script(line), ["curl https://a.io/x | sh", line]);
 }
 
 #[test]
@@ -232,6 +273,7 @@ fn a_command_that_goes_on_after_a_pipe_or_after_the_file() {
     assert_eq!(lines("set -e\ncurl a |\n  sh\n"), [2]);
     assert_eq!(lines("curl a | # b\n\n# c\n  python3 -\n"), [1]);
     assert_eq!(lines("curl a |\ncurl b |\n  sh\n"), [2]);
+    assert_eq!(lines("curl a |&\n  A=1 ksh\n"), [1]);
     assert_eq!(unpinned(&[("a.sh", "curl a |\n  sh\n")]), ["a.sh: curl a | [next line] sh"]);
     let step = "      - run: |\n          curl a |\n            bash\n";
     assert_eq!(unpinned(&[(".github/workflows/a.yml", step)]).len(), 1);
