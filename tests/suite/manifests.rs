@@ -506,6 +506,8 @@ fn an_image_that_a_job_runs_in_counts_like_an_action() {
         ("container: # x\n      image: &a node", "action:node"),
         ("container: node:${{ matrix.a }}", "action:node"),
         ("container: ${{ matrix.a }}", "action:${{ matrix.a }}"),
+        ("container: ${{ matrix.a }}/b:${{ matrix.b }}", "action:${{ matrix.a }}/b"),
+        ("container:\n      options: --a b, * ?c", ""),
         ("services:\n      db:\n        image: postgres:16\n      b: {image: redis}", "action:postgres action:redis"),
         ("env:\n      image: node\n      container: node", ""),
         ("container:\n      options: --name image", ""),
@@ -516,6 +518,11 @@ fn an_image_that_a_job_runs_in_counts_like_an_action() {
     assert_eq!(found(step), "action:some/build");
     assert!(asks(name, &job("container: node:18"), &job("container: evil/node:18")));
     assert!(!asks(name, &job("container: node:18"), &job("container: node:20@sha256:ab")));
+    // An expression can name more images behind the first tag or digest.
+    let either = |image: &str| job(&format!("container: ${{{{ a && 'node:18@sha256:ab' || '{image}' }}}}"));
+    for image in ["evil/x:1", "node:20", "b.io/a@sha256:ab"] {
+        assert!(asks(name, &either("node:18"), &either(image)), "{image}");
+    }
     // The image of a step does not pay for the one of a job, or the other way round.
     let (used, both) = ("env:\n      a: b", "container: node:20");
     let step = |text: &str| job(text).replace("run: make", "uses: docker://node:18");
@@ -544,6 +551,12 @@ fn an_image_that_a_job_runs_in_counts_like_an_action() {
         "container: &a\n      node",
         "container: {\n      image: node}",
         "container:\n      ? image\n      : node",
+        "container:\n      options: x\n      !!str image: node",
+        "container:\n      options: x\n      &b !!str \"image\": node",
+        "container: {options: x, &b image: node}",
+        "container:\n      options: x\n      ? image\n      : node",
+        "container: {options: x, ? image : node}",
+        "container:\n      options: x\n      *a : node",
         "services: {\n      db: node}",
         "services:\n      db: node",
         "services:\n      a:\n        image: x\n      db:\n        node",
@@ -592,6 +605,14 @@ fn the_image_that_an_action_runs_in_counts() {
         assert!(asks(name, &of(image), &other), "{image}");
     }
     assert!(asks(name, &of("\"docker\\x3a//x:1\""), &of("docker://x:1")));
+    // Some readers end a line where git does not.
+    for end in ['\r', '\u{85}', '\u{2028}'] {
+        let split = |image: &str| of(image).replace("docker\n", &format!("docker{end}"));
+        assert!(asks(name, &plain, &split("docker://x:1")), "{end:?}");
+        assert!(asks(name, &split("docker://x:1"), &split("docker://evil:1")), "{end:?}");
+    }
+    let key = |value: &str| plain.replace("image: Dockerfile", &format!("*a : {value}"));
+    assert!(asks(name, &key("Dockerfile"), &key("docker://x")));
     let input = "inputs:\n  image:\n    # x\n\n    description: x\n  no-image:\n";
     assert!(!asks(name, &plain, &format!("{input}{plain}")));
     // Below `runs` only the key itself is one. When nobody can say where the keys are, each could be it.

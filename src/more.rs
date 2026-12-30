@@ -44,14 +44,16 @@ pattern!(
     IMAGE,
     r#"(?:^["']?container|(?:^|[{,]\s*)["']?(image))["']?\s*:\s*(?:[&!]\S*\s+)*((?:\$\{\{[^{}]*\}\}|[^\s{},])*)"#
 );
+// The key of an image, or one that can be it, in a form that `IMAGE` does not read.
+pattern!(ODD_IMAGE, r#"(?:^|[{,]\s*)(?:\?(?:\s|$)|(?:[&!]\S*\s+)+["']?image["']?\s*:)"#);
 /// No honest line names so many images.
 const MANY: usize = 50;
 pattern!(ACTION_FILE, r"(?:^|/)action\.ya?ml$");
 // A part of a container or of the services that stands elsewhere.
-pattern!(ALIAS, r#"[:{,\[]\s*\*[^\s*]"#);
+pattern!(ALIAS, r"(?:^|[:{,\[]\s*)\*[^\s*]");
 // The image of an action, and one that can be read: a file, or the address of an image.
 pattern!(RUNS, r#"^["']?runs["']?\s*:"#);
-pattern!(IMAGE_KEY, r#"^\?|image["']?\s*:"#);
+pattern!(IMAGE_KEY, r#"^[?*]|image["']?\s*:"#);
 pattern!(READ, r#"^["']?image["']?\s*:\s+["']?(?:docker://[\w./:@-]+|[\w./-]+)["']?(?:\s+#.*)?$"#);
 // A key whose value is not in its line.
 pattern!(BARE, r#"^["']?[\w-]+["']?\s*:\s*(?:[&!]\S*(?:\s+|$))*(?:#.*)?$"#);
@@ -176,6 +178,10 @@ fn images_in(key: &str) -> Option<Vec<String>> {
         let tag = name.rfind('/').unwrap_or(0);
         let end = name[tag..].find(':').map_or(name.len(), |at| tag + at);
         found.push(format!("action:docker://{} of a job", &name[..end]));
+        // A cut in an expression leaves out an image that it can name.
+        if name[..end].matches("${{").count() > name[..end].matches("}}").count() {
+            found.push(format!("action:docker://{image} of a job, with the whole expression"));
+        }
     }
     Some(found)
 }
@@ -247,6 +253,7 @@ fn jobs(text: &[String]) -> Option<Vec<Job>> {
                 let images = images_in(&key);
                 job.outside |= ALIAS.is_match(&key);
                 job.unread |= job.outside || images.is_none() || (bare && !PLAIN_KEY.is_match(&key));
+                job.unread |= ODD_IMAGE.is_match(&key);
                 // A container and a service can be only an image.
                 let whole = top && services.is_some();
                 if !top && services == Some(usize::MAX) {
@@ -378,6 +385,8 @@ fn own_images(lines: &[String]) -> Vec<String> {
     let named = lines.iter().filter(|line| line.contains("docker://"));
     let named: Vec<_> = named.map(|line| images_in(line.trim_start())).collect();
     let unread = named.contains(&None);
+    // Another reader ends a line where `named` does not.
+    let split = lines.iter().any(|line| line.contains(LINE_ENDS));
     let mut found: Vec<String> = named.into_iter().flatten().flatten().collect();
     let rows = lines.iter().flat_map(|line| line.split(LINE_ENDS));
     let rows = rows.map(|row| (row.len() - row.trim_start_matches(' ').len(), row.trim()));
@@ -395,7 +404,7 @@ fn own_images(lines: &[String]) -> Vec<String> {
             let own = below.is_none_or(|(runs, below)| at >= runs && *column == below);
             let read =
                 if BARE.is_match(key) { next(at).is_some() } else { READ.is_match(key) && images_in(key).is_some() };
-            own && !read && IMAGE_KEY.is_match(&unescaped(key))
+            own && (split || !read) && IMAGE_KEY.is_match(&unescaped(key))
         });
     found.extend(unread.then(|| format!("action:the image of the action is not in its line {:016x}", hash(lines))));
     found
