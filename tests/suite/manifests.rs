@@ -817,3 +817,26 @@ fn the_image_of_a_job_that_a_step_hid_counts() {
     let before = read("uses: docker://x\u{1}of\u{1}a\u{1}job");
     assert_eq!(failing(&before, &read("run: make")), ["dependencies"]);
 }
+
+#[test]
+fn an_item_that_2_4_0_did_not_know_pays_for_no_other() {
+    let follow = |mut side: slopgate::Measured, old: &str, new: &str| {
+        side.follow(&[(old.to_owned(), new.to_owned())].into());
+        side
+    };
+    // Two files make the same key, and only the first is known.
+    let first = "{\"dependencies\":{\"a\":\"x:/requirements.txt: pip:b://c\"}}\n";
+    let second = ("package.json: npm:a from x:/requirements.txt", "b://c\n");
+    let before = follow(measured(&[("package.json", first), second]), "package.json", "sub/package.json");
+    assert_eq!(failing(&before, &measured(&[("sub/package.json", first), second])), ["dependencies"]);
+    // The floor has the key of the option.
+    let floor = ("package.json", "{\"dependencies\":{\"a/requirements.txt: pip:other index https://e.x/s\":\"1\"}}");
+    let (option, odd) = ("x --index-url https://e.x/s\n", "package.json: npm:a/requirements.txt");
+    let before = follow(measured(&[floor, (odd, option)]), odd, "z/requirements.txt");
+    assert_eq!(failing(&before, &measured(&[floor, ("z/requirements.txt", option)])), ["dependencies"]);
+    // A file can have the name of the checkout as a whole.
+    let long = format!("x = \"{}\"\n", "q".repeat(4200));
+    let before = follow(measured(&[("the whole checkout", &long)]), "the whole checkout", "b");
+    let after = measured(&[("b", "words\n"), ("the\u{85}whole checkout", &long)]);
+    assert!(failing(&before, &after).contains(&"unmeasured_files"));
+}

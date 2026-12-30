@@ -74,16 +74,6 @@ fn came<'a>(base: &[&'a Item], head: &[&'a Item], moves: bool, same: fn(&Item) -
     minus(new, minus(base.iter().copied(), head.iter().copied(), same), text)
 }
 
-/// The items beside the floor that version 2.4.0 finds.
-fn before<'a>(side: &'a Measured, metric: &str) -> Vec<&'a Item> {
-    let items = side.more.get(metric).into_iter().flatten().filter(|item| item.before().is_some());
-    if metric != "dependencies" {
-        return items.collect();
-    }
-    let mut known: HashSet<&str> = side.of(metric).iter().map(|item| &*item.key).collect();
-    items.filter(|item| item.before().is_some_and(|key| known.insert(key) || key.contains(" from "))).collect()
-}
-
 /// The lines of the copies that the change made. Tests may repeat what they repeated before, and a line that the change
 /// only moves is not new.
 fn new_copies(head: &Measured, base: &Measured) -> HashSet<(usize, usize)> {
@@ -168,8 +158,9 @@ fn additions<'a>(base: &'a Measured, head: &'a Measured, metric: &str) -> (Vec<&
     // stopped, so either comparison is enough.
     let moves = MOVES.contains(&metric);
     let all = |side: &'a Measured| of(side).iter().collect::<Vec<_>>();
+    let old = |side: &'a Measured| of(side).iter().filter(|item| item.is_old).collect::<Vec<_>>();
     let mut new = came(&all(base), &all(head), moves, Item::identity);
-    let old = came(&before(base, metric), &before(head, metric), moves, |item| (item.before().unwrap_or(&item.key), 0));
+    let old = came(&old(base), &old(head), moves, |item| (item.before().unwrap_or(&item.key), 0));
     let known: HashSet<*const Item> = new.iter().map(|item| std::ptr::from_ref(*item)).collect();
     new.extend(old.into_iter().filter(|item| !known.contains(&std::ptr::from_ref(*item))));
     if metric == "dependencies" {

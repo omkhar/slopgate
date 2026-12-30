@@ -106,7 +106,7 @@ fn a_report_fills_its_page_to_the_last_byte() {
     let of = |last: usize| {
         let item = |n: usize| {
             let text = "a".repeat(if n == 0 { last } else { 990 });
-            Item { key: format!("{n:04} {text}"), shown: None, file: "a.py".to_owned(), line: 1 }
+            Item { key: format!("{n:04} {text}"), shown: None, file: "a.py".to_owned(), line: 1, is_old: true }
         };
         let mut head = Measured::default();
         head.items.insert("todo_markers", (0..987).map(item).collect());

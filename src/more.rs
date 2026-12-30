@@ -7,7 +7,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 
 use crate::{
     CHECKOUT, GATE_ACTION, GITHUB, Item, Kind, LATER, Measured, SECURITY_SUPPRESSION, SKIP, SOURCE, SUPPRESSION, TODO,
-    Tracked,
+    TOO_MUCH, Tracked,
     budget::Budget,
     copies, hash, hollow, idle, is_code, lint_config, manifest,
     piece::{LIMIT, cost},
@@ -412,6 +412,15 @@ fn own_images(lines: &[String]) -> Vec<String> {
     found
 }
 
+/// The dependencies beside the floor, each with the first file that has it.
+#[derive(Default)]
+struct Deps<'a> {
+    /// By the key with where the name of the file ends in it.
+    all: BTreeMap<(String, usize), &'a str>,
+    /// Those that version 2.4.0 finds, by the key that it gives them.
+    old: BTreeMap<String, &'a str>,
+}
+
 /// The dependencies that `file` declares in a way that version 2.1.0 does not read.
 fn dependencies(file: &Tracked, odd: Option<&[String]>) -> Vec<String> {
     let found = std::iter::once(&file.lines[..]).chain(odd).flat_map(|lines| manifest::more(&file.name, lines));
@@ -428,8 +437,10 @@ fn dependencies(file: &Tracked, odd: Option<&[String]>) -> Vec<String> {
     });
     // The image that an action itself runs in.
     let own = if ACTION_FILE.is_match(&file.name) { own_images(&file.lines) } else { Vec::new() };
-    // A step can hold any text, but no end of a line, so none of them is the image of a job.
-    let images = images.chain(own).map(|image| image + LATER);
+    // A step can hold any text, but no end of a line, so none of them is the image of a job. Version 2.4.0 has none that
+    // starts with a quote.
+    let images =
+        images.chain(own).map(|image| if image.starts_with("action:\"") { image + "\n" } else { image + LATER });
     found.chain(known.into_iter().flatten().map(|dep| printable(&dep))).chain(images).collect()
 }
 
@@ -477,7 +488,7 @@ impl Found {
         &mut self,
         file: &'a Tracked,
         blob: &str,
-        deps: &mut BTreeMap<(String, usize), &'a str>,
+        deps: &mut Deps<'a>,
         pins: &mut Vec<manifest::Pin>,
     ) -> Option<()> {
         let late = file.kind == Kind::Late;
@@ -495,7 +506,10 @@ impl Found {
                 let key = format!("{name}{}{end}", printable(dep));
                 self.budget.keep(100 + key.len())?;
                 // Another file can make the same key when its name holds a part of this text.
-                deps.entry((key, name.len())).or_insert(&file.name);
+                if end != "\n" {
+                    deps.old.entry(key.trim_end_matches('\n').to_owned()).or_insert(&file.name);
+                }
+                deps.all.entry((key, name.len())).or_insert(&file.name);
             }
             let new = manifest::pins(&file.name, &lines);
             self.budget.keep(new.iter().map(|pin| 300 + 2 * (pin.action.len() + file.name.len())).sum())?;
@@ -537,6 +551,7 @@ impl Found {
             if package.contains('\n') {
                 item.shown = Some(item.key.clone());
                 item.key.push('\n');
+                item.is_old = false;
             }
             self.add("unpinned_packages", item)?;
         }
@@ -588,7 +603,7 @@ impl Found {
             }
         }
         let files = &*files;
-        let mut deps: BTreeMap<(String, usize), &str> = BTreeMap::new();
+        let mut deps = Deps::default();
         for file in files {
             self.in_file(
                 file,
@@ -598,15 +613,18 @@ impl Found {
             )?;
         }
         let hidden = manifest::go_hidden(files, &self.budget)?;
-        deps.extend(hidden.into_iter().map(|(key, file)| ((key, printable(file).len() + 2), file)));
+        deps.old.extend(hidden.iter().map(|(key, file)| (key.clone(), *file)));
+        deps.all.extend(hidden.into_iter().map(|(key, file)| ((key, printable(file).len() + 2), file)));
         let known: HashSet<&str> = measured.of("dependencies").iter().map(|item| item.key.as_str()).collect();
         // The name of a package can hold any text, and with a blank it is not the one that another item has.
-        for ((key, _), file) in deps {
-            if known.contains(key.as_str()) && !key.contains(" from ") {
-                continue;
-            }
+        let is_known = |key: &str| known.contains(key) && !key.contains(" from ");
+        for ((key, _), file) in deps.all.into_iter().filter(|((key, _), _)| !is_known(key)) {
+            let old = key.trim_end_matches('\n');
+            let is_old = !is_known(old) && (key.len() == old.len() || key.ends_with(LATER));
+            // Of the files with the same key, that version knows only the first.
+            let is_old = is_old && deps.old.get(old) == Some(&file);
             let shown = key.ends_with('\n').then(|| key.trim_end_matches('\n').to_owned());
-            self.add("dependencies", Item { key, shown, file: file.to_owned(), line: 0 })?;
+            self.add("dependencies", Item { key, shown, file: file.to_owned(), line: 0, is_old })?;
         }
 
         let Self { items, budget } = self;
@@ -679,7 +697,7 @@ pub(crate) fn find(
         // What was found so far stays. Nobody has seen the rest, so any other entry in the index is another item.
         (measured.copies, measured.copied_files, measured.is_cut) = (Vec::new(), Vec::new(), true);
         let all = hash(blobs);
-        let item = Item::at(CHECKOUT, 0, "too much to read");
+        let item = Item::at(CHECKOUT, 0, TOO_MUCH);
         let key = format!("{} {all:016x}", item.key);
         let item = Item { shown: Some(item.key), key, ..item };
         found.items.entry("unmeasured_files").or_default().push(item);
