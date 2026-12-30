@@ -52,6 +52,8 @@ fn another_registry_of_npm_counts() {
         (".npmrc", "registry=https://b.io/\n", "registry=\"https://b.io/\" \nengine-strict=true\n"),
         (".yarnrc.yml", "yarnPath: .yarn/releases/yarn-4.1.0.cjs\n", "yarnPath: .yarn/releases/yarn-4.2.0.cjs\n"),
         (".yarnrc.yml", "", "npmRegistryServer: \"https://registry.yarnpkg.com\"\n"),
+        (".npmrc", "", "registry=https://registry.npmjs.com/\n"),
+        (".yarnrc.yml", "", "approvedGitRepositories:\n  - \"https://github.com/a/b.git\"\n  - ssh://git@b.io/a\n"),
         (".yarnrc.yml", "", "npmRegistries:\n  \"https://registry.npmjs.org\":\n    npmAlwaysAuth: true\n"),
         (".yarnrc.yml", "spec: \"https://b.io/v/1.0.0/a.js\"\n", "spec: \"https://b.io/v/1.1.0/a.js\"\n"),
         ("tests/.npmrc", "", "registry=https://b.io/\n"),
@@ -139,6 +141,9 @@ fn a_package_of_poetry_counts() {
         assert!(changed("pyproject.toml", &before, &after), "{before} {after}");
     }
     for (before, after) in [
+        (poetry(""), index("pypi-public", "https://pypi.org/simple/")),
+        (poetry(""), index("pypi-public", "https://pypi.org/simple")),
+        (poetry("a = { version = \"1\", source = \"b\" }"), poetry("a = { version = \"1\", source = \"PyPI\" }")),
         (poetry("a = \"^1.0\""), poetry("A = { version = \"^2.0\", extras = [\"b\"] }")),
         (poetry("a = \"1\""), poetry(group)),
         (

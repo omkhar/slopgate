@@ -52,8 +52,13 @@ pattern!(
     r#"\b(?:ksh|python[\d.]*|perl|node|ruby|php)\s+(?:-\w+\s+)*(?:<\(\s*(?:curl|wget)\s[^)]*\)|-\w*[cer]\s+["']?(?:\$\(|`)\s*(?:curl|wget)\s[^)`]*[)`])"#
 );
 // The same in PowerShell.
-pattern!(INVOKED, r"(?i)\b(?:iwr|irm|invoke-(?:webrequest|restmethod))\s[^|;]*\|\s*(?:iex|invoke-expression)\b");
-pattern!(INVOKES, r"(?i)\b(?:iex|invoke-expression)\b[^|;]*?(?:\b(?:iwr|irm)|invoke-\w+t|downloadstring\()[^|;)]*");
+pattern!(
+    INVOKED,
+    r"(?i)\b(?:iwr|irm|invoke-(?:webrequest|restmethod))\s+[^\s|;][^|;]*\|\s*(?:iex|invoke-expression)\b"
+);
+pattern!(INVOKES, r"(?i)\b(?:iex|invoke-expression)[\s(][^|;]*?(?:\b(?:iwr|irm)|invoke-\w+t|downloadstring\()[^|;)]*");
+// Another shell cannot run it, so a script only tells a user of Windows what to do.
+pattern!(POWERSHELL, r"^\s*(?:(?:exec|then|else|do|sudo)\s+)*(?:[^\s\x22]*/)?(?:powershell|pwsh)(?:\.exe)?\s");
 pattern!(
     INSTALL,
     r"\b(?:(pip3?|pipx|uv\s+pip|uv\s+tool)\s+(?:install|run)|(uvx)|(npm)\s+(?:install|i|add)\s+(?:[^\s|;&#>]+\s+)*?(?:-g|--global)|(npx|bunx|pnpm\s+dlx|yarn\s+dlx|npm\s+exec)|(cargo)\s+install|(gem)\s+install)\s+([^|;&#>]*)"
@@ -200,7 +205,7 @@ fn piped(line: &str) -> impl Iterator<Item = String> {
 
 /// The unpinned packages that one line fetches, and whether a manifest names each. One that only a newer pattern finds has
 /// the end of a line in it.
-fn on_line(line: &str, shell: bool) -> Vec<String> {
+fn on_line(line: &str, shell: bool, posix: bool) -> Vec<String> {
     if !FETCHES.is_match(line) {
         return Vec::new();
     }
@@ -217,7 +222,9 @@ fn on_line(line: &str, shell: bool) -> Vec<String> {
     found.extend(MORE_TAKEN.find_iter(line).map(|hit| format!("{}\n", hit.as_str())));
     found.extend(PIPED.find_iter(line).map(|hit| hit.as_str().to_owned()));
     found.extend(piped(line));
-    found.extend(INVOKED.find_iter(line).chain(INVOKES.find_iter(line)).map(|hit| format!("{}\n", hit.as_str())));
+    if !posix || POWERSHELL.is_match(line) {
+        found.extend(INVOKED.find_iter(line).chain(INVOKES.find_iter(line)).map(|hit| format!("{}\n", hit.as_str())));
+    }
     for hit in INSTALL.captures_iter(line) {
         let words = &hit[7];
         let npx = hit.get(4).is_some();
@@ -276,7 +283,7 @@ fn in_text(line: &str, known: &[String]) -> Vec<String> {
     }
     let lines = text.split(if value.is_empty() { "\n" } else { "\\n" });
     let known: Vec<String> = known.iter().map(|package| package.replace("\\\"", "\"")).collect();
-    let found = lines.flat_map(|line| on_line(line, true)).filter(|package| !known.contains(package));
+    let found = lines.flat_map(|line| on_line(line, true, false)).filter(|package| !known.contains(package));
     found.map(|package| format!("{package} in a text\n")).collect()
 }
 
@@ -299,6 +306,7 @@ pub(crate) fn find(file: &Tracked, long: &mut Vec<(usize, u64)>) -> Vec<(usize, 
         return Vec::new();
     }
     let shell = matches!(file.suffix.as_str(), ".sh" | ".bash" | ".yml" | ".yaml" | "" | ".json");
+    let posix = matches!(file.suffix.as_str(), ".sh" | ".bash");
     let (mut found, mut in_texts) = (Vec::new(), Vec::new());
     let (mut start, mut joined) = (0, String::new());
     let mut texts = Texts { unsure: !shell || file.suffix == ".json", ..Texts::default() };
@@ -342,7 +350,7 @@ pub(crate) fn find(file: &Tracked, long: &mut Vec<(usize, u64)>) -> Vec<(usize, 
         // A backslash in a comment joins nothing, so a joined line is read as a whole.
         let shown = if texts.unsure || start < number { None } else { SHOWN.captures(read) };
         let read = shown.and_then(|hit| hit.get(1)).map_or(read, |command| command.as_str());
-        let (known, mut texts_here) = (on_line(read, shell), Vec::new());
+        let (known, mut texts_here) = (on_line(read, shell, posix), Vec::new());
         if yaml && in_texts.len() <= MANY && read.contains(['\\', '{']) {
             texts_here = in_text(read, &known);
             in_texts.extend(texts_here.iter().map(|package| (start + 1, format!("{package}{end}"))));
@@ -365,7 +373,7 @@ pub(crate) fn find(file: &Tracked, long: &mut Vec<(usize, u64)>) -> Vec<(usize, 
         joined.clear();
     }
     for (number, line) in texts.held {
-        found.extend(on_line(&line, shell).into_iter().map(|package| (number + 1, package)));
+        found.extend(on_line(&line, shell, posix).into_iter().map(|package| (number + 1, package)));
     }
     if in_texts.len() > MANY {
         // One item for the whole file, so that each edit of it is another one.

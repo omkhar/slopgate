@@ -68,7 +68,7 @@ pattern!(
 pattern!(FROM, r"(?i)^\s*(?:from\s+(?:--\S+\s+)*(\S+)(?:\s+as\s+(\S+))?|copy\s.*?--from=(\S+))");
 // A line without quotes that sets a registry of npm or has an address, and one that sets the usual registry.
 pattern!(REGISTRY, r"(?i)registry\w*\s*[=:]\s*\S|://");
-pattern!(USUAL, r"https://registry\.(?:npmjs\.org|yarnpkg\.com)/?:?$");
+pattern!(USUAL, r"https://registry\.(?:npmjs\.(?:org|com)|yarnpkg\.com)/?:?$|^\s*-\s+[\w+]+://");
 re!(SEPARATORS, r"[-_.]+");
 
 const NPM_KEYS: [&str; 4] = ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"];
@@ -278,11 +278,13 @@ fn sources(base: &str, text: &str) -> Option<BTreeSet<String>> {
     let groups = groups.chain([tool("poetry", "dependencies"), tool("poetry", "dev-dependencies")]);
     let poetry: Vec<_> = groups.flat_map(entries).filter(|(name, _)| *name != "python").collect();
     found.extend(poetry.iter().filter_map(|(name, _)| Some(newer(format!("{} of Poetry", pip(name)?)))));
-    found.extend(table_sources("poetry", poetry.into_iter()).into_iter().map(newer));
+    let others = table_sources("poetry", poetry.into_iter()).into_iter();
+    found.extend(others.filter(|item| !item.to_lowercase().ends_with(" from source pypi")).map(newer));
     for index in tool("poetry", "source").and_then(Value::as_array).into_iter().flatten() {
         let text = |key| index.get(key).and_then(Value::as_str);
         let named = |url| format!("poetry:index {} {}", word(text("name").unwrap_or("")), origin(url));
-        found.extend(text("url").map(named).map(newer));
+        let url = text("url").filter(|url| url.trim_end_matches('/') != "https://pypi.org/simple");
+        found.extend(url.map(named).map(newer));
     }
     Some(found)
 }
