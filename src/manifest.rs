@@ -7,7 +7,7 @@ use std::{
 
 use toml::{Table, Value};
 
-use crate::{Item, Kind, Tracked, budget::Budget, hash, piece::LIMIT, printable};
+use crate::{Item, Kind, LATER, Tracked, budget::Budget, hash, piece::LIMIT, printable};
 
 // The key can be quoted and can sit in a flow mapping. A container image is an action too.
 re!(
@@ -300,6 +300,8 @@ pub(crate) struct Pin {
     pub is_commit: bool,
     /// The numbers in the comment beside it that can be its version, without the `v`: some with a dot, some without.
     pub versions: Rc<[String]>,
+    /// The name of the file in the head. The item keeps the old one.
+    pub file: Rc<str>,
     /// What a report shows when this is a decision.
     pub item: Item,
 }
@@ -319,7 +321,7 @@ fn versions(comment: &str) -> Rc<[String]> {
 
 /// The actions that a workflow or an action uses, but not those in the checkout and no images.
 pub(crate) fn pins(name: &str, lines: &[String]) -> Vec<Pin> {
-    let mut found = Vec::new();
+    let (mut found, file) = (Vec::new(), Rc::from(name));
     if !is_workflow(name, name.rsplit('/').next().unwrap_or(name)) {
         return found;
     }
@@ -339,6 +341,7 @@ pub(crate) fn pins(name: &str, lines: &[String]) -> Vec<Pin> {
                 reference: if is_commit { reference.to_lowercase() } else { reference.to_owned() },
                 is_commit,
                 versions: Rc::clone(&versions),
+                file: Rc::clone(&file),
                 item: Item::at(name, number + 1, &text),
             });
         }
@@ -346,23 +349,59 @@ pub(crate) fn pins(name: &str, lines: &[String]) -> Vec<Pin> {
     found
 }
 
+/// What a list of requirements does not write out: an address that a backslash splits, or an option or an address in a variable.
+fn in_parts(lines: &[String], found: &mut BTreeSet<String>) {
+    // The lines of one command, with the backslashes in it. A comment has a blank before it.
+    let mut joined = " ".to_owned();
+    for line in lines.iter().map(String::as_str).chain([""]) {
+        joined += line;
+        if line.ends_with('\\') && !line.trim_start().starts_with('#') {
+            continue;
+        }
+        // The last word that is more than a backslash, and the last one of all.
+        let (mut before, mut last) = (String::new(), "");
+        for word in uncommented(&joined).split_whitespace() {
+            let bare = word.replace(['"', '\'', '\\'], "");
+            let scheme = bare.split("://").next().unwrap_or_default();
+            let is_split = scheme.len() < bare.len() && (word.contains('\\') || last.ends_with('\\'));
+            // A variable can also be a version, a part of a marker, a hash, the name of another list or of a feature.
+            let is_held = scheme.split_once("${").is_some_and(|(head, _)| {
+                let option = if head.starts_with('-') { head } else { &before };
+                let is_plain = ["-r", "-c", "--r", "--c", "--h", "--no-b", "--o", "--u", "--g", "--ins"]
+                    .iter()
+                    .any(|name| option.starts_with(name));
+                // The extras of a folder: they are no address.
+                let is_extra = (option == "-e" || option.starts_with("--ed")) && head.rfind('[') > head.rfind(']');
+                let is_whole = head.is_empty() && (before.is_empty() || before.ends_with('@'));
+                (option.starts_with('-') && !is_plain && !is_extra) || head.contains('@') || is_whole
+            });
+            if is_split || is_held {
+                found.insert(format!("pip:not written out {}\n", origin(&bare)));
+            }
+            last = word;
+            before = if bare.is_empty() { before } else { bare };
+        }
+        " ".clone_into(&mut joined);
+    }
+}
+
 /// The dependencies that `dependencies` does not read, and some that it reads.
 pub(crate) fn more(name: &str, lines: &[String]) -> BTreeSet<String> {
     let base = name.rsplit('/').next().unwrap_or(name);
     // Another revision is no other package.
     let address = |line: &String| {
-        ADDRESS.captures(line).map(|found| {
-            let address = &found[1];
-            let end = REVISION
-                .find(address)
-                .map_or(address.len(), |found| found.as_str().find('@').unwrap_or(0) + found.start());
-            let (address, revision) = address.split_at(end);
-            format!("pip:{address}{}", climbing(revision).replacen('#', " #", 1))
-        })
+        let found = ADDRESS.captures(line)?;
+        let address = &found[1];
+        let end = REVISION.find(address).map_or(address.len(), |hit| hit.as_str().find('@').unwrap_or(0) + hit.start());
+        let (address, revision) = address.split_at(end);
+        Some(format!("pip:{address}{}", climbing(revision).replacen('#', " #", 1)))
     };
     match base {
         "go.mod" => [required, replaced].into_iter().flat_map(|read| go_mod(lines, go_words, read)).collect(),
-        "package.json" | "pyproject.toml" | "Cargo.toml" => sources(base, &lines.join("\n")).unwrap_or_default(),
+        // A name or an address in them can hold the end of a line, which marks an item of another kind.
+        "package.json" | "pyproject.toml" | "Cargo.toml" => {
+            sources(base, &lines.join("\n")).into_iter().flatten().map(|source| printable(&source)).collect()
+        }
         _ if REQUIREMENTS_FILE.is_match(name) => {
             let option = |line: &String| Some(format!("pip:index {}", origin(&OPTION_ADDRESS.captures(line)?[1])));
             let mut found: BTreeSet<String> =
@@ -372,10 +411,11 @@ pub(crate) fn more(name: &str, lines: &[String]) -> BTreeSet<String> {
                 let bare = uncommented(line).replace(['"', '\'', '\\'], "");
                 for source in ANY_OPTION.captures_iter(&bare).map(|option| origin(&option[1])) {
                     if !found.contains(&format!("pip:index {source}")) {
-                        found.insert(format!("pip:other index {source}"));
+                        found.insert(format!("pip:other index {source}{LATER}"));
                     }
                 }
             }
+            in_parts(lines, &mut found);
             found
         }
         _ if is_workflow(name, base) => unnamed(lines),

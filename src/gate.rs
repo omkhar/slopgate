@@ -6,7 +6,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use crate::{
-    GATED, Item, Measured, Result, Tools,
+    CHECKOUT, GATED, Item, Measured, Result, Tools,
     copies::{self, Copy, Row},
     git,
     manifest::Pin,
@@ -16,6 +16,11 @@ use crate::{
 /// A change to this metric fails in either direction: the gate may not be edited without a reason.
 const FROZEN: &str = "gate_workflow";
 const COPIES: &str = "duplicate_lines";
+/// All full commits, and all other references. No name of a tag or a branch has a blank.
+const COMMIT: &str = "a commit";
+const LOOSE: &str = "no commit";
+pattern!(VERSION, r"^v?\d+(?:\.\d+)*$");
+pattern!(NUMBER, r"\d+");
 const MAX_ANNOTATIONS: usize = 10;
 /// How many items of one metric a report names, and how many characters of each. The verdict uses all.
 const MAX_ITEMS: usize = 1000;
@@ -38,20 +43,35 @@ pub struct Verdict {
     pub new: Vec<(&'static str, Item)>,
 }
 
-/// The items of `ours` that `theirs` does not have, counting copies.
-fn minus<'a>(ours: &'a [Item], theirs: &[Item]) -> Vec<&'a Item> {
-    let mut left: HashMap<&str, usize> = HashMap::new();
+/// The items of `ours` that `theirs` does not have, counting copies. Two are equal when `same` says the same of both.
+fn minus<'a>(
+    ours: impl IntoIterator<Item = &'a Item>,
+    theirs: impl IntoIterator<Item = &'a Item>,
+    same: fn(&Item) -> (&str, usize),
+) -> Vec<&'a Item> {
+    let mut left: HashMap<(&str, usize), usize> = HashMap::new();
     for item in theirs {
-        *left.entry(&item.key).or_default() += 1;
+        *left.entry(same(item)).or_default() += 1;
     }
-    let unmatched = |item: &&Item| match left.get_mut(item.key.as_str()) {
-        Some(count) if *count > 0 => {
-            *count -= 1;
-            false
+    let mut found = Vec::new();
+    for item in ours {
+        match left.get_mut(&same(item)) {
+            Some(count) if *count > 0 => *count -= 1,
+            _ => found.push(item),
         }
-        _ => true,
-    };
-    ours.iter().filter(unmatched).collect()
+    }
+    found
+}
+
+/// The items of `head` that `base` does not have. When they `move`, what left one file pays once for the same text in another.
+fn came<'a>(base: &[&'a Item], head: &[&'a Item], moves: bool, same: fn(&Item) -> (&str, usize)) -> Vec<&'a Item> {
+    let new = minus(head.iter().copied(), base.iter().copied(), same);
+    if !moves {
+        return new;
+    }
+    let text: fn(&Item) -> (&str, usize) =
+        |item| (item.key.strip_prefix(&printable(&item.file)).unwrap_or(&item.key), 0);
+    minus(new, minus(base.iter().copied(), head.iter().copied(), same), text)
 }
 
 /// The lines of the copies that the change made. Tests may repeat what they repeated before, and a line that the change
@@ -81,13 +101,20 @@ fn moved<'a>(base: &Measured, head: &'a Measured) -> Vec<&'a Item> {
     let majors = named.iter().filter_map(|(action, version)| Some((*action, version.split_once('.')?.0)));
     let majors: HashSet<(&str, &str)> = majors.collect();
     let said: HashSet<&str> = named.iter().map(|(action, _)| *action).collect();
-    // How much more often each file uses an action without a commit.
-    let mut grown: HashMap<(&str, &str), isize> = HashMap::new();
+    // How much more often each file uses an action at a commit, without one, and at each tag or branch. The checkout has no name.
+    let mut grown: HashMap<(&str, &str, &str), isize> = HashMap::new();
     for (side, step) in [(base, -1), (head, 1)] {
-        for pin in side.pins.iter().filter(|pin| !pin.is_commit) {
-            *grown.entry((&*pin.action, &*pin.item.file)).or_default() += step;
+        for pin in &side.pins {
+            // A file with another name has the same uses as before, but one of a new tag or branch still counts.
+            let (old, file) = (&*pin.item.file, &*pin.file);
+            let (at, all) = if pin.is_commit { (COMMIT, "all commits") } else { (LOOSE, "") };
+            let uses = [(all, old), (at, file), (at, ""), (&*pin.reference, file)];
+            uses.into_iter().for_each(|(at, file)| *grown.entry((&*pin.action, at, file)).or_default() += step);
         }
     }
+    let form = |pin: &Pin| NUMBER.replace_all(&pin.reference, "#").into_owned();
+    let loose = base.pins.iter().filter(|pin| !pin.is_commit);
+    let tags: HashSet<_> = loose.map(|pin| (&*pin.action, form(pin))).collect();
     // Dependabot leaves a comment as it is that has only the major version.
     let is_old = |pin: &&Pin| {
         let mut full = pin.versions.iter().filter(|version| version.contains('.')).peekable();
@@ -104,11 +131,16 @@ fn moved<'a>(base: &Measured, head: &'a Measured) -> Vec<&'a Item> {
     let new: HashSet<(&str, &str)> = new.map(|pin| (&*pin.action, &*pin.reference)).collect();
     let is_moved = |pin: &&Pin| {
         let at = (&*pin.action, &*pin.reference);
-        !known.contains(&at)
-            && match pin.is_commit {
-                true => said.contains(at.0) && !new.contains(&at),
-                false => pinned.contains(at.0) && grown[&(at.0, &*pin.item.file)] > 0,
-            }
+        if pin.is_commit {
+            return !known.contains(&at) && said.contains(at.0) && !new.contains(&at);
+        }
+        let file = &*pin.file;
+        let more = |at, file| grown.get(&(&*pin.action, at, file)).copied().unwrap_or_default();
+        // A use without a commit can go to another version, but it pays for no commit that went.
+        let is_version = || VERSION.is_match(at.1) || tags.contains(&(at.0, form(pin)));
+        let is_new = || !known.contains(&at) && (more("", &pin.item.file) > 0 || !is_version());
+        let is_lost = || more(COMMIT, file) < 0 || (more(COMMIT, "") < 0 && more(LOOSE, file) > 0);
+        pinned.contains(at.0) && more(at.1, file) > 0 && (is_lost() || is_new())
     };
     head.pins.iter().filter(is_moved).map(|pin| &pin.item).collect()
 }
@@ -122,30 +154,30 @@ fn additions<'a>(base: &'a Measured, head: &'a Measured, metric: &str) -> (Vec<&
             new_copies(head, base).into_iter().map(|(file, line)| (head.copied_files[file].as_str(), line)).collect();
         return (of(head).iter().filter(|item| new.contains(&(item.file.as_str(), item.line))).collect(), Vec::new());
     }
-    let text = |item: &Item| item.key.strip_prefix(&printable(&item.file)).unwrap_or(&item.key).to_owned();
-    let mut left: HashMap<String, usize> = HashMap::new();
-    for item in minus(of(base), of(head)).into_iter().filter(|_| MOVES.contains(&metric)) {
-        *left.entry(text(item)).or_default() += 1;
-    }
-    let plain = |side: &'a Measured| side.plain.get(metric).map_or(side.of(metric), Vec::as_slice);
-    let mut new = minus(of(head), of(base));
-    // What left one file pays once for the same text in another.
-    new.retain(|item| match left.get_mut(&text(item)) {
-        Some(count) if *count > 0 => {
-            *count -= 1;
-            false
-        }
-        _ => true,
-    });
+    // Two items of files with odd names can have the same key. Version 2.4.0 did not tell them apart, and what it stops stays
+    // stopped, so either comparison is enough.
+    let moves = MOVES.contains(&metric);
+    let all = |side: &'a Measured| of(side).iter().collect::<Vec<_>>();
+    let old = |side: &'a Measured| of(side).iter().filter(|item| item.is_old).collect::<Vec<_>>();
+    let mut new = came(&all(base), &all(head), moves, Item::identity);
+    let old = came(&old(base), &old(head), moves, |item| (&item.key, 0));
+    let known: HashSet<*const Item> = new.iter().map(|item| std::ptr::from_ref(*item)).collect();
+    new.extend(old.into_iter().filter(|item| !known.contains(&std::ptr::from_ref(*item))));
     if metric == "dependencies" {
         new.extend(moved(base, head));
     }
+    let plain = |side: &'a Measured| side.plain.get(metric).map_or(side.of(metric), Vec::as_slice);
     if plain(head).len() > plain(base).len() {
-        new.extend(minus(plain(head), plain(base)));
+        new.extend(minus(plain(head), plain(base), Item::identity));
     }
     // An item with a line is a job name, and one that goes hides nothing.
-    let gone = || minus(of(base), of(head)).into_iter().filter(|item| item.line == 0).collect();
-    (new, if metric == FROZEN { gone() } else { Vec::new() })
+    let gone = minus(of(base), of(head), Item::identity).into_iter().filter(|item| item.line == 0);
+    // Nobody can say what went from a base that was not read to its end, so each change of it counts.
+    let unread = |side: &'a Measured| side.more.get("unmeasured_files").map_or(&[][..], Vec::as_slice);
+    let unread = minus(unread(base), unread(head), Item::identity)
+        .into_iter()
+        .filter(|item| base.is_cut && item.file == CHECKOUT);
+    (new, if metric == FROZEN { gone.chain(unread).collect() } else { Vec::new() })
 }
 
 /// The start of a very long text.
@@ -183,8 +215,8 @@ pub fn compare(base: &Measured, head: &Measured, allowed: &BTreeSet<String>, gat
     };
     for &metric in gated {
         let (before, after) = (base.of(metric), head.of(metric));
-        let added = minus(after, before);
-        let removed = if metric == FROZEN { minus(before, after) } else { Vec::new() };
+        let added = minus(after, before, Item::identity);
+        let removed = if metric == FROZEN { minus(before, after, Item::identity) } else { Vec::new() };
         let floor = after.len() > before.len() || (metric == FROZEN && !(added.is_empty() && removed.is_empty()));
         let (mut added, mut removed) = if floor { (added, removed) } else { (Vec::new(), Vec::new()) };
         // An item of both lists is shown once.

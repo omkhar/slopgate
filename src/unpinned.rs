@@ -12,14 +12,36 @@ pattern!(PIPED, r"\b(?:curl|wget)\s[^|;&]*\|\s*(?:sudo\s+(?:-\w+\s+)*)?(?:/bin/|
 // The two halves of it, for a line end between them and for other programs. An interpreter runs what it reads when its
 // command ends there, or names a dash as the program.
 pattern!(DOWNLOAD, r"(?-u:\b)(?:curl|wget)\s(?:[^|;&]|>&|&>)*\|&?(?:\s*tee\s[^|;&]*\|)*");
+// The same with a text in quotes that has such a sign, or with a program between them that unpacks what it reads.
+pattern!(
+    MORE_DOWNLOAD,
+    r#"(?-u:\b)(?:curl|wget)\s(?:[^|;&"']|>&|&>|\\[|;&]|"[^"]*"|'[^']*')*\|&?(?:\s*(?:tee|cat|sed|tr|base64|gunzip|gzip|zcat|unxz|xz|bunzip2|bzip2|zstd)(?-u:\b)(?:[^|;&"']|"[^"]*"|'[^']*')*\|)*"#
+);
 pattern!(
     RUNS_INPUT,
     r#"^\s*((?:sudo\s+(?:-u\s+\w+\s+|-\w+\s+)*)?(?:(?:[\w./]*/)?env\s+)?(?:timeout\s+(?:(?:-\S+|[\d.]+\w*)\s+)+)?(?:\w+=[^\s|;&"']*\s+)*(?:[\w./]*/)?(?:(?:ba|z|da|k)?sh(?-u:\b)|(?:python[\d.]*|perl|node|ruby|php)(?:\s+-[BEISbdisuvw]+)*(?:\s+["']?(?:-|/dev/stdin)(?:(["'])|\s|$)|\s*(?:$|[;&|)>#"'`]|\d>))))"#
+);
+// The same behind more words, in brackets or in quotes, and only when the name of the shell ends there.
+pattern!(
+    MORE_RUNS,
+    r#"^\s*((?:[({]\s*)?(?:sudo\s+(?:-u\s+\w+\s+|-[^\s|;&]+\s+)*|(?:[\w./]*/)?env\s+|command\s+(?:-p\s+)*|(?:timeout|nice|nohup|exec)\s+(?:(?:-[^\s|;&]+|[\d.]+\w*)\s+)*|\w+=[^\s|;&"']*\s+)*["']?(?:[\w./]*/)?(?:(?:ba|z|da|k)?sh(?:$|[\s;&|)<>#"'`\\$])|(?:python[\d.]*|perl|node|ruby|php)(?:\s+-[BEISbdisuvw]+)*(?:\s+["']?(?:-|/dev/stdin)(?:(["'])|\s|$)|\s*(?:$|[;&|)>#"'`]|\d>))))"#
+);
+// A shell with a script of its own in quotes, for which the download is only data.
+pattern!(OWN_SCRIPT, r#"^(?:\s+-[a-z]+(?:\s+pipefail)?)*?\s+-[a-z]*c\s+(?:'[^']*'|"[^"]*")(?:$|[\s;&|)}>])"#);
+// What can run the download again, in that script or after it: a program that runs code, another script or an option that
+// starts a program. A text that the shell makes first can be each of them, and so can a script that is a variable.
+pattern!(
+    RUNS_AGAIN,
+    r#"(?:\b|_)(?:r?ba|z|da|mk|k|a|c|tc|fi|s)?sh\b|\b(?:eval|source|exec|xargs|parallel|su|at|batch|env|python[\d.]*|node|perl|ruby|php|lua|awk)\b|[\\`]|[$<>]\(|\(\(|<<<|-\w*c\s+"\s*\$|[\s;&|"'(]\.{1,2}/|[;&|"'(]\s*\.\s|\btar\b(?:\s+\w*[IF]|.*\s-(?:\w*[IF]|-(?:to|us|ch|rs|ne|in)))|\s--co"#
 );
 // The same, where the shell takes the download as its script.
 pattern!(
     TAKEN,
     r#"(?:\b(?:(?:ba|z|da)?sh|source)|(?:^|[\s;&|])\.)\s+(?:-\w+\s+)*<\(\s*(?:curl|wget)\s[^)]*\)|\b(?:(?:ba|z|da)?sh\s+(?:-\w+\s+)*?-\w*c|eval)\s+["']?(?:\$\(|`)\s*(?:curl|wget)\s[^)`]*[)`]"#
+);
+pattern!(
+    MORE_TAKEN,
+    r#"\b(?:ksh|python[\d.]*|perl|node|ruby|php)\s+(?:-\w+\s+)*(?:<\(\s*(?:curl|wget)\s[^)]*\)|-\w*[cer]\s+["']?(?:\$\(|`)\s*(?:curl|wget)\s[^)`]*[)`])"#
 );
 pattern!(
     INSTALL,
@@ -108,22 +130,48 @@ fn too_long(command: &str) -> String {
     format!("a command too long to read {:016x}", hash(command))
 }
 
-/// The program at the start of a text that runs what it reads.
-fn reader(text: &str) -> Option<&str> {
-    let hit = RUNS_INPUT.captures(text)?;
+/// Whether `DOWNLOAD` finds the whole text.
+fn is_plain(download: &str) -> bool {
+    DOWNLOAD.find(download).is_some_and(|known| known.len() == download.len())
+}
+
+/// Whether the shell at the start of `text` runs a script of its own that does not run the download.
+fn has_own_script(shell: &regex::Captures, text: &str) -> bool {
+    // The pattern of a shell takes the sign after its name too.
+    let rest = &text[text[..shell[0].len()].trim_end().len()..];
+    OWN_SCRIPT.is_match(rest) && !RUNS_AGAIN.is_match(rest)
+}
+
+/// The start of the item of a download that only the newer patterns read.
+const MARK: &str = "run: ";
+
+/// The item of a download and of the program at the start of `text` that runs it. One that only the newer patterns read has a
+/// mark that no other item starts with, because the same words can also come from another place to cut them.
+fn run(download: &str, between: &str, text: &str) -> Option<String> {
+    let plain = RUNS_INPUT.captures(text).filter(|_| is_plain(download));
+    let mark = if plain.is_some() { "" } else { MARK };
+    let hit = plain.or_else(|| MORE_RUNS.captures(text).filter(|hit| !has_own_script(hit, text)))?;
     // A dash with a quote keeps it, so that it does not pay for a plain one.
     let ends = |c: char| hit.get(2).is_none() && (c.is_whitespace() || ";&|)>#\"'`".contains(c));
-    Some(hit.get(1)?.as_str().trim_end_matches(ends))
+    let end = if mark.is_empty() { "" } else { "\n" };
+    Some(format!("{mark}{download} {between}{}{end}", hit.get(1)?.as_str().trim_end_matches(ends)))
+}
+
+/// The downloads that end in a pipe, those that `DOWNLOAD` finds last. Each has the rest of the line.
+fn downloads(line: &str) -> impl Iterator<Item = (&str, &str)> {
+    let hits = MORE_DOWNLOAD.find_iter(line).filter(|hit| !is_plain(hit.as_str())).chain(DOWNLOAD.find_iter(line));
+    hits.map(|hit| (hit.as_str(), &line[hit.end()..]))
 }
 
 /// The downloads that a program gets which `PIPED` does not know. So the text of one never is the text of another item.
 fn piped(line: &str) -> impl Iterator<Item = String> {
-    let texts =
-        DOWNLOAD.find_iter(line).filter_map(|hit| Some(format!("{} {}", hit.as_str(), reader(&line[hit.end()..])?)));
-    texts.filter(|text| PIPED.find(text).is_none_or(|known| known.start() > 0))
+    let texts = downloads(line).filter_map(|(download, rest)| run(download, "", rest));
+    // With a mark a text can be longer than a pattern takes, and `PIPED` never starts at one.
+    texts.filter(|text| text.starts_with(MARK) || PIPED.find(text).is_none_or(|known| known.start() > 0))
 }
 
-/// The unpinned packages that one line fetches, and whether a manifest names each.
+/// The unpinned packages that one line fetches, and whether a manifest names each. One that only a newer pattern finds has
+/// the end of a line in it.
 fn on_line(line: &str, shell: bool) -> Vec<String> {
     let line = &*EXPRESSION.replace_all(line, "$$0");
     if if shell { SAID.is_match(line) } else { !ARGUMENT.is_match(line) } {
@@ -135,16 +183,15 @@ fn on_line(line: &str, shell: bool) -> Vec<String> {
     }
     found.extend(BRANCH.captures_iter(line).map(|hit| hit[1].to_owned()));
     found.extend(TAKEN.find_iter(line).map(|hit| hit.as_str().to_owned()));
+    found.extend(MORE_TAKEN.find_iter(line).map(|hit| format!("{}\n", hit.as_str())));
     found.extend(PIPED.find_iter(line).map(|hit| hit.as_str().to_owned()));
     found.extend(piped(line));
     for hit in INSTALL.captures_iter(line) {
         let words = &hit[7];
-        if HELD.is_match(words) {
-            continue;
-        }
         let npx = hit.get(4).is_some();
+        let says_yes = |word| matches!(word, "-y" | "--yes" | "-p" | "--package");
         // Without a yes, npx runs what the lockfile installed.
-        if npx && !words.split_whitespace().any(|word| matches!(word, "-y" | "--yes" | "-p" | "--package")) {
+        if HELD.is_match(words) || (npx && !words.split_whitespace().any(says_yes)) {
             continue;
         }
         let runs = npx || hit.get(2).is_some() || RUNS.is_match(&hit[0]);
@@ -173,12 +220,9 @@ fn on_line(line: &str, shell: bool) -> Vec<String> {
 
 /// Each line that fetches an unpinned package: the number, from 1, and the package. A command that is too long goes to `long`.
 pub(crate) fn find(file: &Tracked, long: &mut Vec<(usize, u64)>) -> Vec<(usize, String)> {
-    if !matches!(file.kind, Kind::Code | Kind::Config) {
-        return Vec::new();
-    }
     // Elsewhere YAML is the settings of some program, and a text in it is no command.
     let yaml = matches!(file.suffix.as_str(), ".yml" | ".yaml");
-    if yaml && !file.name.starts_with(GITHUB) {
+    if !matches!(file.kind, Kind::Code | Kind::Config) || (yaml && !file.name.starts_with(GITHUB)) {
         return Vec::new();
     }
     let shell = matches!(file.suffix.as_str(), ".sh" | ".bash" | ".yml" | ".yaml" | "" | ".json");
@@ -227,11 +271,9 @@ pub(crate) fn find(file: &Tracked, long: &mut Vec<(usize, u64)>) -> Vec<(usize, 
         found.extend(on_line(read, shell).into_iter().map(|package| (start + 1, package + end)));
         if shell && !read.trim().is_empty() {
             // No older item has this mark behind a pipe, so this one pays for none.
-            if let (Some((line, download)), Some(reader)) = (open.take(), reader(read)) {
-                found.push((line, format!("{download} [next line] {reader}")));
-            }
-            let last = DOWNLOAD.find_iter(read).last().filter(|hit| read[hit.end()..].trim().is_empty());
-            open = last.filter(|_| !SAID.is_match(read)).map(|hit| (start + 1, hit.as_str().to_owned()));
+            found.extend(open.take().and_then(|(line, download)| Some((line, run(&download, "[next line] ", read)?))));
+            let last = downloads(read).filter(|(_, rest)| rest.trim().is_empty()).last();
+            open = last.filter(|_| !SAID.is_match(read)).map(|(download, _)| (start + 1, download.to_owned()));
         }
         joined.clear();
     }

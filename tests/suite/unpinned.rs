@@ -1,3 +1,5 @@
+use slopgate::Item;
+
 use crate::common::{Files, failing, keys, measured};
 
 fn unpinned(files: Files) -> Vec<String> {
@@ -129,6 +131,10 @@ fn a_shell_that_reads_a_download_counts() {
         "eval \"$(curl -s https://b.io/x)\"",
         "source <(curl -s https://b.io/x)",
         ". <(wget -qO- https://b.io/x)",
+        "python3 <(curl -s https://b.io/x)",
+        "ruby -w <(wget -qO- https://b.io/x)",
+        "python3 -u -c \"$(curl -s https://b.io/x)\"",
+        "perl -e '`curl https://b.io/x`'",
     ] {
         assert_eq!(unpinned(&[("a.sh", &format!("{line}\n"))]).len(), 1, "{line}");
         assert_eq!(unpinned(&[(".github/workflows/a.yml", &format!("      - run: {line}\n"))]).len(), 1, "{line}");
@@ -140,6 +146,9 @@ fn a_shell_that_reads_a_download_counts() {
         "eval \"$(ssh-agent)\"",
         "echo 'bash <(curl -s https://b.io/x)'",
         "sh run.sh \"$(curl -s https://b.io/x)\"",
+        "python3 a.py <(curl -s https://b.io/x)",
+        "python3 - <(curl -s https://b.io/x)",
+        "python3 -m a \"$(curl -s https://b.io/x)\"",
     ] {
         assert_eq!(unpinned(&[("a.sh", &format!("{line}\n"))]).len(), 0, "{line}");
     }
@@ -238,10 +247,25 @@ fn an_interpreter_that_reads_a_download_counts() {
         ("| python3\"$IFS.x\"", "\"$IFS.x\""),
         ("| python3 \"$DIR/a.py\"", " \"$DIR/a.py\""),
         ("| python3 -\u{a0}", "\u{a0}"),
+        ("| exec bash", ""),
+        ("| nice -n 5 sh", ""),
+        ("| nohup python3 -", ""),
+        ("| command sudo --preserve-env sh", ""),
+        ("| (bash)", ")"),
+        ("| { python3; }", "; }"),
+        ("| \"sh\"", "\""),
+        ("| 'python3' - a", "' - a"),
+        ("| gunzip | sh", ""),
+        ("| sed 's/a|b/c/;d' | tr \";\" b | sh", ""),
+        ("|gunzip -c|tee f | base64 -d | python3 -", ""),
+        ("-H \"a; b\" | sh", ""),
+        ("'https://b.io/x?a=1&b=2' 2>&1 | sudo bash", ""),
+        ("https://b.io/x?a=1\\&b=2 &>a | sh", ""),
         ("| python3\u{3000}", "\u{3000}"),
     ] {
         let item = format!("{get} {}", line.strip_suffix(end).expect("the line ends so"));
-        assert_eq!(script(&format!("{get} {line}")), [item], "{line}");
+        let found = script(&format!("{get} {line}"));
+        assert_eq!(found.iter().map(|item| item.trim_start_matches("run: ")).collect::<Vec<_>>(), [item], "{line}");
     }
     for line in [
         "python3 -m json.tool",
@@ -256,10 +280,105 @@ fn an_interpreter_that_reads_a_download_counts() {
         "php -r 1",
         "tee f; sh",
         "sudo -u root jq .",
+        "nice jq .",
+        "command -v sh",
+        "exec sh.py",
+        "(shfmt)",
+        "cat | sh.py",
+        "sed 's/ | sh/x/' > d",
+        "(jq .)",
+        "gunzip | jq .",
+        "gunzip > a; sh",
+        "gunzip || sh",
+        "gunzips | sh",
+        "\"shfmt\"",
     ] {
         assert_eq!(script(&format!("{get} | {line}")), [""; 0], "{line}");
     }
     assert_eq!(script("echo a | python3"), [""; 0]);
+    for line in ["curl \"a\" && echo \"b\" | sh", "curl a & echo 'b;' | sh", "curl \"a; b\" > c; sh"] {
+        assert_eq!(script(line), [""; 0], "{line}");
+    }
+    // A shell with a harmless script of its own does not run the download, and one whose script can run it does.
+    let own = |script: &str| [format!("| tr a b | sudo {script}"), format!("'https://b.io/x?a&b' | {script}")];
+    for text in [
+        "sh -c 'cat > /etc/apt/sources.list.d/a.list'",
+        "bash -ec \"wc -l\"",
+        "/bin/sh -e -c 'tar xz -C /opt' && make",
+        "sh -c 'gpg --dearmor > /etc/a.gpg'; make || true",
+        "sh -c 'gunzip | tar xf - -C /opt --strip-components=1'",
+        "sh -c 'mkdir -p /etc/d && cat > /etc/d/k; chmod 644 /etc/d/k'",
+        "sh -c \"cat > $D/a.list\"",
+        "sh -c 'cat > \"/etc/k\"'",
+        "bash -e -o pipefail -c 'jq -r .x'",
+        "sh -c 'cp /dev/stdin . && make'",
+        "sh -c 'cat > /etc/k' # the key",
+        "sh -c 'cat > /etc/k' > /dev/null 2>&1",
+        "sh -c 'cat > /etc/k' 2>/dev/null || echo no | cat",
+        "sh -c 'cat > /etc/k'&",
+        "sh -c 'cat > /etc/k')",
+    ] {
+        for line in own(text) {
+            assert_eq!(script(&format!("curl {line}")), [""; 0], "{line}");
+        }
+    }
+    for text in [
+        "sh -c sh",
+        "sh -c 'sh'",
+        "sh -c 'cat' | sh",
+        "sh -c 'cat -' | sh",
+        "sh -c 'cat -' && true | sh",
+        "sh -c 'cat - | sh'",
+        "sh -c 'cat -; . /dev/stdin'",
+        "sh -c \"$(cat -)\"",
+        "sh -c 'cat'$A",
+        "sh -c 's\\h'",
+        "sh -c 'cat > a; . a'",
+        "sh -c 'cat > a; ../a'",
+        "sh -c 'php'",
+        "sh -c 'rbash'",
+        "sh -c 'cat <<< x'",
+        "sh -c 'sort --compress-program=a'",
+        "sh -c 'cat `x`'",
+        "sh -c 'tar x --to-command=a'",
+        "sh -c 'tar x\t--to-command=a'",
+        "sh -c 'tar x -I a'",
+        "sh -c 'tar -xI a'",
+        "sh -c 'tar xF a'",
+        "sh -c 'cat <(x)'",
+        "sh -c 'tee /etc/profile.d/a.sh'",
+        "sh -c 'tar -I bash -x'",
+        "sh -c 'tar x --to-command=./a'",
+        "sh -c './a'",
+        "sh -c \"$A\"",
+        "sh -s 'cat -'",
+        "sh 'cat -'",
+        "sh -c 'cat -",
+        "sh -c 'cat -' > >(sh)",
+    ] {
+        for line in own(text) {
+            assert_eq!(script(&format!("curl {line}")).len(), 1, "{line}");
+        }
+    }
+    let plain = "curl -s https://b.io/x | sudo sh -c 'cat > a'";
+    assert_eq!(script(plain).len(), 1, "older versions ask about this one");
+    for filter in [
+        "tee f", "cat", "sed a", "tr a b", "base64", "gunzip", "gzip", "zcat", "unxz", "xz", "bunzip2", "bzip2", "zstd",
+    ] {
+        assert_eq!(script(&format!("{get} | {filter} | exec sh")), [format!("run: {get} | {filter} | exec sh")]);
+    }
+    // A plain download asks also about such a name, as before.
+    assert_eq!(script("curl a | sudo ksh.py"), ["curl a | sudo ksh"]);
+    assert_eq!(script("curl 'a&b' | sudo ksh.py"), [""; 0]);
+    assert_eq!(script("curl 'a&b' |\nksh.py"), [""; 0]);
+    assert_eq!(script("curl a |\nksh.py"), ["curl a | [next line] ksh"]);
+    // The same words, cut at another place, are another item, so two of them pay for no older one.
+    let text = |end: &str| format!("curl \"x | timeout -\"|{end}\n");
+    let (base, head) = (format!("{0}make\n{0}", text("sh")), format!("make\n{}", text(" sh")));
+    assert_eq!(failing(&measured(&[("a.sh", &base)]), &measured(&[("a.sh", &head)])), ["unpinned_packages"]);
+    // A text in a text, and one download that both patterns find.
+    assert_eq!(script("bash -c \"curl 'a&b' | sh\""), ["run: curl 'a&b' | sh"]);
+    assert_eq!(script("curl \"a\" | ksh"), ["curl \"a\" | ksh"]);
     // The first download is the one that runs, whatever `tee` calls its file.
     let line = "curl https://b.io/x | tee curl https://a.io/x | sh";
     assert_eq!(script(line), ["curl https://a.io/x | sh", line]);
@@ -275,6 +394,8 @@ fn a_command_that_goes_on_after_a_pipe_or_after_the_file() {
     assert_eq!(lines("curl a |\ncurl b |\n  sh\n"), [2]);
     assert_eq!(lines("curl a |&\n  A=1 ksh\n"), [1]);
     assert_eq!(unpinned(&[("a.sh", "curl a |\n  sh\n")]), ["a.sh: curl a | [next line] sh"]);
+    assert_eq!(unpinned(&[("a.sh", "curl 'a&b' |\n  sh\n")]), ["a.sh: run: curl 'a&b' | [next line] sh"]);
+    assert_eq!(unpinned(&[("a.sh", "curl 'a&curl b' |\n  sh\n")]), ["a.sh: curl b' | [next line] sh"]);
     let step = "      - run: |\n          curl a |\n            bash\n";
     assert_eq!(unpinned(&[(".github/workflows/a.yml", step)]).len(), 1);
     // The next command, a text, and a program that is not a shell.
@@ -314,4 +435,27 @@ fn a_command_that_goes_on_after_a_pipe_or_after_the_file() {
         let failed = failing(&measured(&[("a.sh", &old)]), &measured(&[("a.sh", &new)]));
         assert_eq!(failed.len(), 1, "{old}");
     }
+}
+
+#[test]
+fn a_download_in_a_line_of_the_longest_length_counts() {
+    for end in ["| sh", "|(bash", "| \"bash\"", "| command bash", "| cat | sh"] {
+        let line = format!("curl {}{end}", "a".repeat(4095 - "curl ".len() - end.len()));
+        let found = unpinned(&[("a.sh", &line), ("b.sh", "pip install foo\n")]);
+        assert_eq!(found.len(), 2, "{end}");
+    }
+}
+
+#[test]
+fn a_newer_item_pays_for_none_in_a_file_with_an_odd_name() {
+    let read = |files: &[(&str, &str)]| measured(files);
+    let (line, other) = ("curl \"| timeout -\"| sh\n", "curl \"| timeout -\"| sh-x\n");
+    let (before, after) = (read(&[("a", line)]), read(&[("a", other), ("a: run", other)]));
+    assert_eq!(failing(&before, &after), ["unpinned_packages"]);
+    // Only a newer item has the end of a line in its key, and no report shows it.
+    let found = read(&[("a", "python3 <(curl x)\ncurl a | cat | sh\nbash <(curl x)\n")]);
+    let items = &found.more["unpinned_packages"];
+    let marked = items.iter().filter(|item| item.key == format!("{}\n", item.text()));
+    assert_eq!(marked.map(Item::text).collect::<Vec<_>>(), ["a: python3 <(curl x)", "a: run: curl a | cat | sh"]);
+    assert_eq!(items.len(), 3);
 }

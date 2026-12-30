@@ -128,6 +128,11 @@ re!(TOOL_KEY, r"^(ruff|mypy|pylint|pyright|bandit|coverage|vulture)[.=]");
 // Only a full commit with a plain version comment, and only a known label of an Ubuntu runner. Anything else stays in the shape.
 re!(PIN, r"^(\s*-?\s*uses:\s*[^@\s]+)@[0-9a-f]{40} +# *v?[0-9][0-9A-Za-z.+-]*$");
 re!(RUNNER, r"^(\s*runs-on:) +ubuntu-(?:latest|2[46]\.04(?:-arm)?)$");
+/// What an item says of a checkout that is too much to read.
+const TOO_MUCH: &str = "too much to read";
+/// The name that a report gives to a checkout that is too much to read.
+const CHECKOUT: &str = "the whole checkout";
+
 /// The gate can hold its pins in this composite action, so each file in it belongs to the gate.
 const GATE_ACTION: &str = ".github/actions/slopgate/";
 
@@ -142,7 +147,10 @@ fn printable(text: &str) -> String {
     text.replace(char::is_control, " ")
 }
 
-/// One thing that a metric counts. Two items are the same thing when their keys are equal.
+/// The end of a dependency that version 2.4.0 finds without it. One that only a newer version finds ends in one end of a line. No other item has one in its key, so the text of none is the same.
+pub(crate) const LATER: &str = "\n\n";
+
+/// One thing that a metric counts. Two items are the same thing when their keys are equal and name the same file.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Item {
     pub key: String,
@@ -151,17 +159,25 @@ pub struct Item {
     pub file: String,
     /// The line in the file, from 1; 0 when the item has no single line.
     pub line: usize,
+    /// Whether version 2.4.0 finds it too.
+    pub is_old: bool,
 }
 
 impl Item {
     fn at(file: &str, line: usize, text: &str) -> Self {
         let key = format!("{}: {}", printable(file), printable(text));
-        Self { key, shown: None, file: file.to_owned(), line }
+        Self { key, shown: None, file: file.to_owned(), line, is_old: true }
     }
 
     /// The item of a file that should be read and is not.
     fn unread(file: &str) -> Self {
         Self::at(file, 0, "cannot be read")
+    }
+
+    /// The key and where the name of its file ends in it, so that no name of another file makes the same item.
+    fn identity(&self) -> (&str, usize) {
+        let file = printable(&self.file);
+        (&self.key, if self.key.starts_with(&file) { file.len() } else { 0 })
     }
 
     /// What a report shows.
@@ -220,7 +236,9 @@ impl Measured {
     /// that moves to another folder points at another file, so it stays.
     pub fn follow(&mut self, renames: &HashMap<String, String>) {
         let folder = |name: &str| name.rsplit_once('/').map_or("", |(folder, _)| folder).to_owned();
-        for item in self.more.values_mut().flatten() {
+        // The checkout as a whole is no file, also when a file has this name.
+        let whole = Item::at(CHECKOUT, 0, TOO_MUCH).key;
+        for item in self.more.values_mut().flatten().filter(|item| !item.key.starts_with(&whole)) {
             let Some(name) = renames.get(&item.file) else { continue };
             if let Some(rest) = item.key.strip_prefix(&printable(&item.file))
                 && (folder(name) == folder(&item.file) || !rest.contains(more::LINK))
@@ -229,6 +247,11 @@ impl Measured {
                 name.clone_into(&mut item.file);
             }
         }
+        self.pins.iter_mut().for_each(|pin| {
+            if let Some(name) = renames.get(&*pin.file) {
+                pin.file = name.as_str().into();
+            }
+        });
     }
 
     /// What a report shows of the items of one metric.
@@ -606,7 +629,7 @@ pub fn measure_within(root: &Path, tools: &Tools, work: usize, kept: usize) -> R
     }
 
     for (key, file) in deps {
-        add("dependencies", Item { key: printable(&key), shown: None, file: file.to_owned(), line: 0 });
+        add("dependencies", Item { key: printable(&key), shown: None, file: file.to_owned(), line: 0, is_old: true });
     }
 
     let mut analysed: Vec<&str> = Vec::new();

@@ -1,7 +1,7 @@
 //! What the search beside the floor costs. Each sum is pinned to the unit, because a part that costs nothing is a part
 //! that can make the gate slow.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use slopgate::{Item, Measured, Tools, gate, measure_within};
 
@@ -106,7 +106,7 @@ fn a_report_fills_its_page_to_the_last_byte() {
     let of = |last: usize| {
         let item = |n: usize| {
             let text = "a".repeat(if n == 0 { last } else { 990 });
-            Item { key: format!("{n:04} {text}"), shown: None, file: "a.py".to_owned(), line: 1 }
+            Item { key: format!("{n:04} {text}"), shown: None, file: "a.py".to_owned(), line: 1, is_old: true }
         };
         let mut head = Measured::default();
         head.items.insert("todo_markers", (0..987).map(item).collect());
@@ -135,4 +135,41 @@ fn a_base_that_ends_the_budget_shows_no_pin_that_stayed() {
     let head = Repo::new(&[(".github/workflows/z.yml", &of("b"))]).measure();
     let asked = gate::compare(&base, &head, &BTreeSet::new(), &["dependencies"]);
     assert_eq!(asked.new.len(), 1);
+}
+
+#[test]
+fn a_change_of_a_base_that_ends_the_budget_can_hide_a_gate_that_went() {
+    let failing = |base: &Measured, head: &Measured, allowed: &[&str]| {
+        let allowed: BTreeSet<String> = allowed.iter().map(|&metric| metric.to_owned()).collect();
+        let verdict = gate::compare(base, head, &allowed, &["gate_workflow", "unmeasured_files"]);
+        (verdict.ok, verdict.report.contains(&format!("`gate_workflow` removed {TOO_MUCH}")))
+    };
+    let gate = "runs:\n  steps:\n    - run: \"slopg\\x61te ci\"\n";
+    let repo = Repo::new(&[(".github/actions/x/action.yml", gate), ("a.py", "x = 1\n")]);
+    let read = |kept: usize| measure_within(&repo.root, &Tools::default(), usize::MAX, kept).expect("git works");
+    let (cut, whole, mut renamed) = (read(0), read(usize::MAX), read(0));
+    renamed.follow(&HashMap::from([("the whole checkout".to_owned(), "a.txt".to_owned())]));
+    assert!(failing(&cut, &cut, &[]).0, "nothing changes");
+    repo.git(&["rm", "-q", "-r", ".github"]);
+    let head = read(usize::MAX);
+    assert_eq!(failing(&whole, &head, &[]), (false, false), "the whole base names the gate");
+    assert_eq!(failing(&cut, &head, &[]), (false, true));
+    assert!(failing(&cut, &head, &["gate_workflow"]).0);
+    // A file with the name of this item can be renamed.
+    assert_eq!(failing(&renamed, &head, &[]), (false, true));
+    // The decision about the size says nothing about the gate.
+    repo.write(".github/tests/a.bin", "x\n");
+    repo.git(&["add", "-A"]);
+    assert_eq!(failing(&cut, &read(0), &["unmeasured_files"]), (false, true));
+    // A line that nobody could read says nothing about the gate when it goes, also from such a base.
+    for name in ["b.py", "c.py"] {
+        repo.write(name, &"x".repeat(5000));
+    }
+    repo.git(&["add", "-A"]);
+    let both = (0..100).map(|step| read(step * 10)).find(|side| keys(side, "unmeasured_files").len() == 2);
+    let both = both.expect("the budget ends after the line");
+    let report = gate::compare(&both, &head, &BTreeSet::new(), &["gate_workflow"]).report;
+    assert!(report.contains(&format!("removed {TOO_MUCH}")) && !report.contains(".py"), "{report}");
+    // A checkout that is too much to read now does not say that anything went.
+    assert_eq!(failing(&head, &read(0), &["unmeasured_files"]), (true, false));
 }

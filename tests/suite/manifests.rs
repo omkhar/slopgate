@@ -361,6 +361,34 @@ fn another_source_of_a_known_package_counts() {
         ("package.json", npm("b/a@%41"), npm("b/a@%41@1")),
         ("requirements.txt", pip("a @ https://b.io/a.git@%41"), pip("a @ https://b.io/a.git@%41@1")),
         ("requirements.txt", pip("-i https://b.io/a"), pip("-i https://b.io/a\"")),
+        // An address in two lines, and one that a variable holds.
+        ("requirements.txt", pip(""), pip("--index-url https:\\\n//b.io/simple")),
+        ("requirements.txt", pip("-i https:\\\n//b.io/a"), pip("-i https:\\\n//c.io/a")),
+        ("requirements.txt", pip("a==1 \\\n  --hash=b"), pip("--index-url \\\n  \"https://b.io/a\"")),
+        ("requirements.txt", pip("").replace('\n', ""), "a==1\n-i ht\\\ntps://b.io/a\\".to_owned()),
+        ("requirements.txt", pip("# \\"), pip("# \\\n-i ${A}")),
+        ("requirements.txt", pip(""), pip("--index-url=${A}")),
+        ("requirements.txt", pip("--index-url ${A}"), pip("--index-url ${B}")),
+        ("requirements.txt", pip("a @ ${A}"), pip("a @ ${B}://c.io/a")),
+        ("requirements.txt", pip("--pre # ${A}"), pip("--pre ${A}")),
+        ("requirements.txt", pip(""), pip("${A}")),
+        ("requirements.txt", pip(""), pip("--pre \\\n  ${A}")),
+        ("requirements.txt", pip(""), pip("-f a${A}")),
+        ("requirements.txt", pip("a==1"), pip("a @ \\\n  ${A}")),
+        ("requirements.txt", pip("a @ x"), pip("a @b${A}")),
+        ("requirements.txt", pip("-e .[b]"), pip("-e ${A}[b]")),
+        ("requirements.txt", pip("-e .[b]"), pip("-e .[b]${A}")),
+        ("requirements.txt", pip("-e ."), pip("-e ./${A}")),
+        ("requirements.txt", pip(""), pip("--extra-index-url=[${A}]")),
+        ("requirements.txt", pip(""), pip("--index-url \\\n  ${A}")),
+        ("requirements.txt", pip(""), pip("--index-url \\\n  \\\n  ${A}")),
+        ("requirements.txt", pip(""), pip("--index-url\\\n  ${A}")),
+        ("requirements.txt", pip(""), pip("--pre \"--index-url\" ${A}")),
+        ("requirements.txt", pip(""), pip("--pre '-i' ${A}")),
+        ("requirements.txt", pip(""), pip("--pre \\--index-url ${A}")),
+        ("requirements.txt", pip("a==1"), pip("a @\\\n  ${A}")),
+        ("requirements.txt", pip(""), pip("\\\n  ${A}")),
+        ("requirements.txt", pip(""), pip("--trusted-host ${A}")),
     ] {
         assert!(asks(name, &before, &after), "{before} {after}");
     }
@@ -389,6 +417,24 @@ fn another_source_of_a_known_package_counts() {
         ("requirements.txt", pip("-i https://b.io/simple"), pip("--index-url https://b.io/simple")),
         ("requirements.txt", pip("-ihttps://b.io/simple"), pip("--extra-index-url=https://b.io/simple")),
         ("requirements.txt", pip(""), pip("-r other.txt\n--no-index\na --hash=sha256:b")),
+        ("requirements.txt", pip("a==1 \\\n  --hash=b"), pip("a==2 \\\n  --hash=c \\\n  --hash=d # https:\\")),
+        ("requirements.txt", pip("b"), pip("b==${A}")),
+        ("requirements.txt", pip("b"), pip("b == ${A}")),
+        ("requirements.txt", pip("b"), pip("b >= 1, < ${A}")),
+        ("requirements.txt", pip("b"), pip("b > ${A}")),
+        ("requirements.txt", pip("b"), pip("b==1.${A}")),
+        ("requirements.txt", pip("b"), pip("b[${A}] ; ${B} == \"x\" and python_version in ${C}")),
+        ("requirements.txt", pip(""), pip("-r a${A}.txt\n--requirement=${A}\n-c ${A}\n--constraint ${A}")),
+        ("requirements.txt", pip("b==1"), pip("b==1 --hash=sha256:${A}")),
+        ("requirements.txt", pip("-e .[b]"), pip("-e .[${A}]")),
+        ("requirements.txt", pip("-e .[b]"), pip("--editable=.[b,${A}]")),
+        ("requirements.txt", pip("-e .[b]"), pip("--editable .[${A}]")),
+        ("requirements.txt", pip("b==1"), pip("b== \\\n  ${A}")),
+        ("requirements.txt", pip("b==1"), pip("b == \\\n  \\\n  ${A}")),
+        ("requirements.txt", pip("b"), pip("--no-binary ${A}\n--only-binary=${B}\nb")),
+        ("requirements.txt", pip("b"), pip("--use-feature=${A}\nb --global-option=\"${B}\" --install-option=\"${C}\"")),
+        ("requirements.txt", pip(""), pip("# -i ${A}\n  # -i https:\\\n//b.io/a")),
+        ("requirements.txt", pip("-i https://${A}@b.io/a"), pip("--index-url https://${A}@b.io/a # ${B}")),
     ] {
         assert!(!asks(name, &before, &after), "{before} {after}");
     }
@@ -422,6 +468,15 @@ fn a_known_action_at_another_commit_with_the_old_version_counts() {
         (uses(&["OLD # v1"]), uses(&["OLD # v1", "NEW"])),
         (uses(&["OLD # v1.2.0", "v1"]), uses(&["main", "v1"])),
         (uses(&["OLD", "v1"]), uses(&["v2", "v2", "OLD"])),
+        // No other use pays for a commit that goes, and a use without one goes only to a version.
+        (uses(&["OLD", "v1"]), uses(&["v1", "v1"])),
+        (uses(&["OLD", "v1", "v2"]), uses(&["v1", "v1"])),
+        (uses(&["OLD", "v1"]), uses(&["main"])),
+        (uses(&["OLD", "v1"]), uses(&["v2"])),
+        (uses(&["OLD", "v1"]), uses(&["main", "OLD"])),
+        (uses(&["OLD", "v1"]), uses(&["v1.x", "OLD"])),
+        (uses(&["OLD", "v1-node20"]), uses(&["v2-deno20", "OLD"])),
+        (uses(&["OLD", "v1-rc1"]), uses(&["v1-rc2"])),
     ] {
         assert!(asks(name, &before, &after), "{before} {after}");
     }
@@ -434,6 +489,12 @@ fn a_known_action_at_another_commit_with_the_old_version_counts() {
         (uses(&["OLD # v1.2.0"]), uses(&["NEW # v2"])),
         (uses(&["OLD # v1.2.0 for go 1.20"]), uses(&["NEW # v1.3.0 for go 1.20"])),
         (uses(&["OLD", "v1"]), uses(&["OLD", "v2"])),
+        (uses(&["OLD", "v1"]), uses(&["OLD", "v2.0.1"])),
+        (uses(&["OLD", "v1"]), uses(&["OLD", "v1", "v1"])),
+        (uses(&["OLD", "main", "v1"]), uses(&["v1", "main"])),
+        (uses(&["OLD", "v4.0.0-rc1"]), uses(&["OLD", "v4.0.0-rc12"])),
+        (uses(&["OLD", "release-1.0"]), uses(&["OLD", "release-1.1"])),
+        (uses(&["OLD", "v2-node20"]), uses(&["OLD", "v3-node24"])),
         (uses(&["OLD", "v1", "v1"]), uses(&["OLD", "v2"])),
         (uses(&["OLD # v1.2.0"]), uses(&["OLD"])),
         (uses(&["v1"]), uses(&["NEW # v1"])),
@@ -443,6 +504,24 @@ fn a_known_action_at_another_commit_with_the_old_version_counts() {
     ] {
         assert!(!asks(name, &before, &after), "{before} {after}");
     }
+    // The commit goes from one file, and another file gets the use without one, or both.
+    let (both, tag) = (uses(&["OLD", "v1"]), uses(&["v1"]));
+    let other = ".github/workflows/b.yml";
+    let asks = |before: &[&str], after: &[&str]| {
+        let of = |texts: &[&str]| measured(&[(name, texts[0]), (other, texts[1])]);
+        failing(&of(before), &of(after)) == ["dependencies"]
+    };
+    assert!(asks(&[&both, ""], &["", &uses(&["v1", "v1"])]));
+    assert!(asks(&[&both, ""], &[&uses(&["v1", "v1"]), &uses(&["OLD"])]));
+    assert!(!asks(&[&both, ""], &["", &both]));
+    let beside = |tag: &str| uses(&["OLD", tag]);
+    assert!(!asks(&[&beside("v1-a"), &beside("v1")], &[&beside("v1-a"), &beside("v2-a")]));
+    assert!(asks(&[&beside("v1"), &beside("v1")], &[&beside("v1"), &beside("v2-a")]));
+    // A step that goes is not the version of another file.
+    let (twice, once) = (uses(&["OLD", "OLD"]), uses(&["OLD"]));
+    assert!(!asks(&[&twice, &uses(&["v4"])], &[&once, &uses(&["v5"])]));
+    assert!(asks(&[&twice, &uses(&["v4"])], &[&once, &uses(&["v4", "v4"])]));
+    assert!(!asks(&[&both, &tag], &[&both, &uses(&["v1", "v1"])]));
     let base = measured(&[(name, &uses(&["OLD # v1.0"]))]);
     let head = measured(&[(name, &uses(&["NEW # v1.0"]))]);
     let found = gate::compare(&base, &head, &BTreeSet::new(), &["dependencies"]);
@@ -472,6 +551,8 @@ fn an_image_that_a_job_runs_in_counts_like_an_action() {
         ("container: # x\n      image: &a node", "action:node"),
         ("container: node:${{ matrix.a }}", "action:node"),
         ("container: ${{ matrix.a }}", "action:${{ matrix.a }}"),
+        ("container: ${{ matrix.a }}/b:${{ matrix.b }}", "action:${{ matrix.a }}/b"),
+        ("container:\n      options: --a b, * ?c", ""),
         ("services:\n      db:\n        image: postgres:16\n      b: {image: redis}", "action:postgres action:redis"),
         ("env:\n      image: node\n      container: node", ""),
         ("container:\n      options: --name image", ""),
@@ -482,6 +563,33 @@ fn an_image_that_a_job_runs_in_counts_like_an_action() {
     assert_eq!(found(step), "action:some/build");
     assert!(asks(name, &job("container: node:18"), &job("container: evil/node:18")));
     assert!(!asks(name, &job("container: node:18"), &job("container: node:20@sha256:ab")));
+    // An expression can name more images behind the first tag or digest.
+    let either = |image: &str| job(&format!("container: ${{{{ a && 'node:18@sha256:ab' || '{image}' }}}}"));
+    for image in ["evil/x:1", "node/x:18", "b.io:5000/a@sha256:ab", "node:18 "] {
+        assert!(asks(name, &either("node:18"), &either(image)), "{image}");
+    }
+    assert!(asks(name, &either("b.io:50/a:1"), &either("b.io:50/b:1")));
+    assert!(asks(name, &either("[a:1, b:1]"), &either("[a:1, c:1]")));
+    let digest = "node:20-slim@sha256:cd";
+    assert!(!asks(name, &either("node:18"), &either(digest)));
+    assert!(!asks(name, &either("node:18"), &either(digest).replace("18@sha256:ab", "20")));
+    assert!(!asks(name, &either("node:18"), &either("node:18").replace(" ||", "  ||")));
+    assert!(!asks(name, &either("b.io:5000/a:1"), &either("b.io:5000/a:2")));
+    let list = |one: &str, two: &str| {
+        job(&format!("container: ${{{{ fromJSON('[\"{one}\",\"{two}\"]')[github.run_attempt] }}}}"))
+    };
+    for image in ["node:20", "node:22-slim", "node:20@sha256:ab"] {
+        assert!(!asks(name, &list("node:18", "b:1"), &list(image, "b:2")), "{image}");
+    }
+    // Older versions ask here, because the last name has a folder.
+    assert!(asks(name, &list("node:18", "a/b:1"), &list("node:20", "a/b:1")));
+    for image in ["evil:20", "evil/node:18", "node/x:18", "b.io:5000/node:18", "node\",\"evil"] {
+        assert!(asks(name, &list("node:18", "b:1"), &list(image, "b:1")), "{image}");
+    }
+    let behind = |end: &str| either("node:18").replace("}}", &format!("}}}}{end}"));
+    assert!(!asks(name, &behind("/a:1"), &behind("/a:2@sha256:ab")));
+    assert!(asks(name, &behind("/a:1"), &behind("/b:1")));
+    assert!(asks(name, &behind(":1/a"), &behind(":1/b")));
     // The image of a step does not pay for the one of a job, or the other way round.
     let (used, both) = ("env:\n      a: b", "container: node:20");
     let step = |text: &str| job(text).replace("run: make", "uses: docker://node:18");
@@ -510,6 +618,12 @@ fn an_image_that_a_job_runs_in_counts_like_an_action() {
         "container: &a\n      node",
         "container: {\n      image: node}",
         "container:\n      ? image\n      : node",
+        "container:\n      options: x\n      !!str image: node",
+        "container:\n      options: x\n      &b !!str \"image\": node",
+        "container: {options: x, &b image: node}",
+        "container:\n      options: x\n      ? image\n      : node",
+        "container: {options: x, ? image : node}",
+        "container:\n      options: x\n      *a : node",
         "services: {\n      db: node}",
         "services:\n      db: node",
         "services:\n      a:\n        image: x\n      db:\n        node",
@@ -558,6 +672,12 @@ fn the_image_that_an_action_runs_in_counts() {
         assert!(asks(name, &of(image), &other), "{image}");
     }
     assert!(asks(name, &of("\"docker\\x3a//x:1\""), &of("docker://x:1")));
+    // Some readers end a line where git does not.
+    for end in ['\r', '\u{85}', '\u{2028}'] {
+        let split = |image: &str| of(image).replace("docker\n", &format!("docker{end}"));
+        assert!(asks(name, &plain, &split("docker://x:1")), "{end:?}");
+        assert!(asks(name, &split("docker://x:1"), &split("docker://evil:1")), "{end:?}");
+    }
     let input = "inputs:\n  image:\n    # x\n\n    description: x\n  no-image:\n";
     assert!(!asks(name, &plain, &format!("{input}{plain}")));
     // Below `runs` only the key itself is one. When nobody can say where the keys are, each could be it.
@@ -593,4 +713,130 @@ fn the_image_that_an_action_runs_in_counts() {
     let step = "runs:\n  using: composite\n  steps:\n    - uses: docker://good/x:1\n";
     assert!(asks(name, &of("docker://good/x:1"), step));
     assert_eq!(keys(&measured(&[("act/a.yml", &of("docker://good/x:1"))]), "dependencies").len(), 0);
+}
+
+#[test]
+fn an_option_in_a_variable_pays_for_no_replaced_module() {
+    let folder = "go.mod: go:a from `x";
+    let base = [(format!("{folder}/requirements.txt"), "${X}`\n"), ("go.mod".to_owned(), "module m\n")];
+    let replaced = "module m\nreplace a => `x/requirements.txt: pip:not written out ${X}`\n";
+    let read = |module| measured(&[(base[0].0.as_str(), base[0].1), ("go.mod", module)]);
+    let (before, after) = (read("module m\n"), read(replaced));
+    assert_eq!(keys(&before, "dependencies"), [format!("{folder}/requirements.txt: pip:not written out ${{X}}`")]);
+    assert_eq!(failing(&before, &after), ["dependencies"]);
+}
+
+#[test]
+fn a_text_in_a_step_pays_for_no_image_of_a_job() {
+    let job = |id: &str, image: &str| {
+        format!("on: push\njobs:\n  {id}:\n    container:\n      image: {image}\n    steps:\n      - run: make\n")
+    };
+    let step =
+        |text: &str| format!("runs:\n  using: composite\n  steps:\n    - shell: bash\n      run: |\n        {text}\n");
+    let name = ".github/workflows/a.yml";
+    for workflow in [job("c", "${{ format(1,? x) }}"), job("\"a,? b\"", "|\n        x")] {
+        let before = measured(&[(name, &workflow)]);
+        let all = keys(&before, "dependencies");
+        let item = all.iter().find(|item| !item.contains('"')).expect("an image");
+        let (start, end) = item.trim_start_matches("action:").rsplit_once(' ').expect("a blank");
+        let after = measured(&[(name, &workflow), ("tool/action.yml", &step(&format!("{start}\n        {end}")))]);
+        assert_eq!(keys(&after, "dependencies").iter().filter(|key| *key == item).count(), 2, "{item}");
+        assert_eq!(failing(&before, &after), ["dependencies"]);
+    }
+}
+
+#[test]
+fn an_odd_folder_pays_for_no_source_of_another_file() {
+    let odd = ("a/pyproject.toml: pip:x from git b/requirements.txt", "\"--index-url\" https://e.io/x\n");
+    let source = "[tool.uv.sources]\nx = { git = \"b/requirements.txt: pip:other index https://e.io/x\" }\n";
+    let read = |text| measured(&[odd, ("a/pyproject.toml", text)]);
+    assert_eq!(failing(&read("[project]\nname = \"n\"\n"), &read(source)), ["dependencies"]);
+    // Here both items have the same text, and only the end of the name differs.
+    let odd = ("go.mod: go:a from `x/requirements.txt", "--index-url https://e.io/x`\n");
+    let read = |text| measured(&[odd, ("go.mod", text)]);
+    let after = read("module m\nreplace a => `x/requirements.txt: pip:index https://e.io/x`\n");
+    let both = keys(&after, "dependencies");
+    assert!(both.len() == 2 && both[0] == both[1], "{both:?}");
+    assert_eq!(failing(&read("module m\n"), &after), ["dependencies"]);
+    // The same when the one goes and the other comes.
+    let after = measured(&[("go.mod", "module m\nreplace a => `x/requirements.txt: pip:index https://e.io/x`\n")]);
+    assert_eq!(failing(&read("module m\n"), &after), ["dependencies"]);
+}
+
+#[test]
+fn a_module_that_two_readers_find_is_one_item() {
+    // One reader sees a module that is called indirect, the other a line that ends before those words.
+    let go_mod = "module m\nrequire a.io/b v1.0.0 \u{2028}// indirect\n";
+    let found = measured(&[("go.mod", go_mod), ("x.go", "package x\n\nimport \"a.io/b\"\n")]);
+    assert_eq!(keys(&found, "dependencies"), ["go.mod: go:a.io/b"]);
+}
+
+#[test]
+fn the_end_of_a_line_in_a_source_is_a_part_of_it() {
+    let cargo = |ends: &str| format!("[package]\nname = \"p\"\n[dependencies]\na = {{ path = \"../x{ends}\" }}\n");
+    let npm = |ends: &str| format!("{{\"dependencies\": {{\"a\": \"file:../x{ends}\"}}}}\n");
+    for (name, text) in [("Cargo.toml", &cargo as &dyn Fn(&str) -> String), ("package.json", &npm)] {
+        for (before, after) in [("", "\\n"), ("\\n", "\\n\\n"), ("\\n", "\\n\\n\\n")] {
+            let [before, after] = [before, after].map(|ends| measured(&[(name, &text(ends))]));
+            assert_eq!(failing(&before, &after), ["dependencies"], "{name}");
+        }
+    }
+    // Another reader ends the line of this name of a package before the rest.
+    let odd = |ends: &str| format!("{{\"dependencies\": {{\"a{ends}\": \"1\"}}}}\u{2028}\n");
+    let [before, after] = ["\\n", "\\n\\n"].map(|ends| measured(&[("package.json", &odd(ends))]));
+    assert!(failing(&before, &after).contains(&"dependencies"));
+    // Only a newer kind of item has the end of a line in its key.
+    let marked = |text: &slopgate::Measured| -> Vec<bool> {
+        text.more["dependencies"].iter().map(|item| item.key.ends_with('\n')).collect()
+    };
+    assert_eq!(marked(&after), [false]);
+    assert_eq!(marked(&measured(&[("Cargo.toml", &cargo("\\n"))])), [false]);
+    let options = "--index-url ${A}\n\"--index-url\" https://e.io/x\n";
+    assert_eq!(marked(&measured(&[("requirements.txt", options)])), [true, true]);
+}
+
+#[test]
+fn an_item_that_only_changes_its_file_name_pays_for_no_other() {
+    let run = |text: &str| format!("curl {text} | sh\n");
+    let long = |text: &str| run(text) + "true\n";
+    let odd = ("a.sh: curl h/b.sh", long("h"));
+    let before = measured(&[("a.sh", &run("h/b.sh: curl h")), ("d.sh", &run("h"))]);
+    let after = measured(&[(odd.0, &odd.1), ("c.sh", &long("h/b.sh: curl h"))]);
+    assert_eq!(failing(&before, &after), ["unpinned_packages"]);
+    // One of two items with the same key goes, and it is not clear which of them pays.
+    let (same, two) = (("a.sh: curl z.sh", run("y")), ("x.sh: curl w.sh", run("z.sh: curl y")));
+    let read = |a: &str, x: &str| measured(&[("a.sh", a), ("x.sh", x), (same.0, &same.1), (two.0, &two.1)]);
+    let (before, after) = (read("make\n", &run("w.sh: curl z.sh: curl y")), read(&run("z.sh: curl y"), "make\n"));
+    assert_eq!(failing(&before, &after), ["unpinned_packages"]);
+}
+
+#[test]
+fn the_image_of_a_job_that_a_step_hid_counts() {
+    let flow = |step: &str| format!("on: push\njobs:\n  a:\n    container: x\n    steps:\n      - {step}\n");
+    let read = |step: &str| measured(&[(".github/workflows/a.yml", &flow(step))]);
+    let before = read("uses: docker://x\u{1}of\u{1}a\u{1}job");
+    assert_eq!(failing(&before, &read("run: make")), ["dependencies"]);
+}
+
+#[test]
+fn an_item_that_2_4_0_did_not_know_pays_for_no_other() {
+    let follow = |mut side: slopgate::Measured, old: &str, new: &str| {
+        side.follow(&[(old.to_owned(), new.to_owned())].into());
+        side
+    };
+    // Two files make the same key, and only the first is known.
+    let first = "{\"dependencies\":{\"a\":\"x:/requirements.txt: pip:b://c\"}}\n";
+    let second = ("package.json: npm:a from x:/requirements.txt", "b://c\n");
+    let before = follow(measured(&[("package.json", first), second]), "package.json", "sub/package.json");
+    assert_eq!(failing(&before, &measured(&[("sub/package.json", first), second])), ["dependencies"]);
+    // The floor has the key of the option.
+    let floor = ("package.json", "{\"dependencies\":{\"a/requirements.txt: pip:other index https://e.x/s\":\"1\"}}");
+    let (option, odd) = ("x --index-url https://e.x/s\n", "package.json: npm:a/requirements.txt");
+    let before = follow(measured(&[floor, (odd, option)]), odd, "z/requirements.txt");
+    assert_eq!(failing(&before, &measured(&[floor, ("z/requirements.txt", option)])), ["dependencies"]);
+    // A file can have the name of the checkout as a whole.
+    let long = format!("x = \"{}\"\n", "q".repeat(4200));
+    let before = follow(measured(&[("the whole checkout", &long)]), "the whole checkout", "b");
+    let after = measured(&[("b", "words\n"), ("the\u{85}whole checkout", &long)]);
+    assert!(failing(&before, &after).contains(&"unmeasured_files"));
 }

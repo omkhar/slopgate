@@ -6,7 +6,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use crate::{
-    GATE_ACTION, GITHUB, Item, Kind, Measured, SECURITY_SUPPRESSION, SKIP, SOURCE, SUPPRESSION, TODO, Tracked,
+    CHECKOUT, GATE_ACTION, GITHUB, Item, Kind, LATER, Measured, SECURITY_SUPPRESSION, SKIP, SOURCE, SUPPRESSION, TODO,
+    TOO_MUCH, Tracked,
     budget::Budget,
     copies, hash, hollow, idle, is_code, lint_config, manifest,
     piece::{LIMIT, cost},
@@ -44,6 +45,10 @@ pattern!(
     IMAGE,
     r#"(?:^["']?container|(?:^|[{,]\s*)["']?(image))["']?\s*:\s*(?:[&!]\S*\s+)*((?:\$\{\{[^{}]*\}\}|[^\s{},])*)"#
 );
+// The key of an image, or one that can be it, in a form that `IMAGE` does not read.
+pattern!(ODD_IMAGE, r#"(?:^|[{,]\s*)(?:\?(?:\s|$)|\*\S+\s*:|(?:[&!]\S*\s+)+["']?image["']?\s*:)"#);
+// The tag and the digest of an image that is a text in an expression, or that ends in one.
+pattern!(REVISION, r#"(["'](?:[\w.-]+(?::\d+)?/)?[\w./-]+|\}\}[\w./-]*)(?::[\w.-]+)?(?:@\w+:\w+)?(["']|$)"#);
 /// No honest line names so many images.
 const MANY: usize = 50;
 pattern!(ACTION_FILE, r"(?:^|/)action\.ya?ml$");
@@ -60,7 +65,6 @@ pattern!(MATRIX_NAME, r#"^["']?\$\{\{ *matrix\.[\w.-]+ *\}\}["']?$"#);
 pattern!(EXPRESSION, r"\$\{\{(?:'[^']*'|[^'}]|\}[^}])*(?:\}\}|$)");
 // The files in which GitHub reads a version and a runner. Any other file of the gate is compared as it is.
 pattern!(GITHUB_READS, r"^\.github/(workflows/[^/]+|actions/(.+/)?action)\.ya?ml$");
-
 pattern!(WORKFLOW, r"^\.github/workflows/[^/]+\.ya?ml$");
 
 /// The text with each character that an escape names.
@@ -145,6 +149,8 @@ struct Job {
     /// Whether an image is not in its line, and whether it can stand outside of the job.
     unread: bool,
     outside: bool,
+    /// Whether a key is not plain, and whether it is an alias.
+    odd: Option<bool>,
     /// Whether nobody can say which lines are the keys.
     unsure: bool,
     text: DefaultHasher,
@@ -176,6 +182,11 @@ fn images_in(key: &str) -> Option<Vec<String>> {
         let tag = name.rfind('/').unwrap_or(0);
         let end = name[tag..].find(':').map_or(name.len(), |at| tag + at);
         found.push(format!("action:docker://{} of a job", &name[..end]));
+        // A cut in an expression leaves out an image that it can name. No older item has a quote there and no blank.
+        if name[..end].matches("${{").count() > name[..end].matches("}}").count() {
+            let image = REVISION.replace_all(image, "$1$2").replace(|c: char| c.is_whitespace() || c.is_control(), "");
+            found.push(format!("action:\"docker://{image}\""));
+        }
     }
     Some(found)
 }
@@ -209,10 +220,7 @@ fn jobs(text: &[String]) -> Option<Vec<Job>> {
         if column == 0 {
             // Such a line can hold a whole job, or a key that is not written out.
             let here = JOBS.is_match(&key);
-            if key.starts_with(['{', '?', '*', '&', '!']) || (here && IN_ONE_LINE.is_match(&key)) {
-                return None;
-            }
-            if here && inside {
+            if key.starts_with(['{', '?', '*', '&', '!']) || (here && (inside || IN_ONE_LINE.is_match(&key))) {
                 return None;
             }
             inside |= here;
@@ -247,6 +255,7 @@ fn jobs(text: &[String]) -> Option<Vec<Job>> {
                 let images = images_in(&key);
                 job.outside |= ALIAS.is_match(&key);
                 job.unread |= job.outside || images.is_none() || (bare && !PLAIN_KEY.is_match(&key));
+                job.odd = job.odd.max(ODD_IMAGE.is_match(&key).then(|| key.contains('*')));
                 // A container and a service can be only an image.
                 let whole = top && services.is_some();
                 if !top && services == Some(usize::MAX) {
@@ -378,6 +387,8 @@ fn own_images(lines: &[String]) -> Vec<String> {
     let named = lines.iter().filter(|line| line.contains("docker://"));
     let named: Vec<_> = named.map(|line| images_in(line.trim_start())).collect();
     let unread = named.contains(&None);
+    // Another reader ends a line where `named` does not.
+    let split = lines.iter().any(|line| line.contains(LINE_ENDS));
     let mut found: Vec<String> = named.into_iter().flatten().flatten().collect();
     let rows = lines.iter().flat_map(|line| line.split(LINE_ENDS));
     let rows = rows.map(|row| (row.len() - row.trim_start_matches(' ').len(), row.trim()));
@@ -395,10 +406,19 @@ fn own_images(lines: &[String]) -> Vec<String> {
             let own = below.is_none_or(|(runs, below)| at >= runs && *column == below);
             let read =
                 if BARE.is_match(key) { next(at).is_some() } else { READ.is_match(key) && images_in(key).is_some() };
-            own && !read && IMAGE_KEY.is_match(&unescaped(key))
+            own && (split || !read) && IMAGE_KEY.is_match(&unescaped(key))
         });
     found.extend(unread.then(|| format!("action:the image of the action is not in its line {:016x}", hash(lines))));
     found
+}
+
+/// The dependencies beside the floor, each with the first file that has it.
+#[derive(Default)]
+struct Deps<'a> {
+    /// By the key with where the name of the file ends in it.
+    all: BTreeMap<(String, usize), &'a str>,
+    /// Those that version 2.4.0 finds, by the key that it gives them.
+    old: BTreeMap<String, &'a str>,
 }
 
 /// The dependencies that `file` declares in a way that version 2.1.0 does not read.
@@ -407,16 +427,21 @@ fn dependencies(file: &Tracked, odd: Option<&[String]>) -> Vec<String> {
     let known = odd.map(|lines| manifest::dependencies(&file.name, lines));
     // `gate` compares a workflow without known jobs as a whole. It reads no images, so none of them changes what it finds.
     let jobs = WORKFLOW.is_match(&file.name).then(|| jobs(&file.lines)).flatten().unwrap_or_default();
-    let whole = if jobs.iter().any(|job| job.outside) { hash(&file.lines) } else { 0 };
+    let whole = if jobs.is_empty() { 0 } else { hash(&file.lines) };
     let images = jobs.into_iter().flat_map(|job| {
-        let text = hash((job.text.finish(), if job.outside { whole } else { 0 }));
-        let unread =
-            job.unread.then(|| format!("action:an image of the job {} is not in its line {text:016x}", job.id));
-        job.images.into_iter().chain(unread)
+        let text = |far| hash((job.text.finish(), if far { whole } else { 0 }));
+        let unread = job.unread.then(|| (job.id, text(job.outside)));
+        let unread = unread.map(|(id, text)| format!("action:an image of the job {id} is not in its line {text:016x}"));
+        let odd = job.odd.map(|far| format!("action:\"a-key-near-an-image-of-a-job-is-not-plain-{:016x}\"", text(far)));
+        job.images.into_iter().chain(unread).chain(odd)
     });
     // The image that an action itself runs in.
     let own = if ACTION_FILE.is_match(&file.name) { own_images(&file.lines) } else { Vec::new() };
-    found.chain(known.into_iter().flatten()).chain(images).chain(own).collect()
+    // A step can hold any text, but no end of a line, so none of them is the image of a job. Version 2.4.0 has none that
+    // starts with a quote.
+    let images =
+        images.chain(own).map(|image| if image.starts_with("action:\"") { image + "\n" } else { image + LATER });
+    found.chain(known.into_iter().flatten().map(|dep| printable(&dep))).chain(images).collect()
 }
 
 /// Whether copies in this file count. Samples that tests read look alike on purpose.
@@ -463,7 +488,7 @@ impl Found {
         &mut self,
         file: &'a Tracked,
         blob: &str,
-        deps: &mut BTreeMap<String, &'a str>,
+        deps: &mut Deps<'a>,
         pins: &mut Vec<manifest::Pin>,
     ) -> Option<()> {
         let late = file.kind == Kind::Late;
@@ -475,9 +500,16 @@ impl Found {
         let lines = if odd.is_some() { Cow::Owned(split(&['\r'])) } else { Cow::Borrowed(&file.lines[..]) };
         if !late && file.kind != Kind::Test {
             for dep in dependencies(file, odd.as_deref()) {
-                let key = if dep.starts_with("action:") { dep } else { format!("{}: {dep}", file.name) };
+                let (dep, end) = dep.split_at(dep.trim_end_matches('\n').len());
+                let name =
+                    if dep.starts_with("action:") { String::new() } else { format!("{}: ", printable(&file.name)) };
+                let key = format!("{name}{}{end}", printable(dep));
                 self.budget.keep(100 + key.len())?;
-                deps.entry(printable(&key)).or_insert(&file.name);
+                // Another file can make the same key when its name holds a part of this text.
+                if end != "\n" {
+                    deps.old.entry(key.trim_end_matches('\n').to_owned()).or_insert(&file.name);
+                }
+                deps.all.entry((key, name.len())).or_insert(&file.name);
             }
             let new = manifest::pins(&file.name, &lines);
             self.budget.keep(new.iter().map(|pin| 300 + 2 * (pin.action.len() + file.name.len())).sum())?;
@@ -515,7 +547,13 @@ impl Found {
             }
         }
         for (line, package) in unpinned::find(file, &mut long) {
-            self.add("unpinned_packages", Item::at(&file.name, line, &package))?;
+            let mut item = Item::at(&file.name, line, &package.replace('\n', ""));
+            if package.contains('\n') {
+                item.shown = Some(item.key.clone());
+                item.key.push('\n');
+                item.is_old = false;
+            }
+            self.add("unpinned_packages", item)?;
         }
         // The gate and the shell can join the same lines.
         long.sort_unstable();
@@ -565,7 +603,7 @@ impl Found {
             }
         }
         let files = &*files;
-        let mut deps: BTreeMap<String, &str> = BTreeMap::new();
+        let mut deps = Deps::default();
         for file in files {
             self.in_file(
                 file,
@@ -574,11 +612,19 @@ impl Found {
                 &mut measured.pins,
             )?;
         }
-        deps.extend(manifest::go_hidden(files, &self.budget)?);
+        let hidden = manifest::go_hidden(files, &self.budget)?;
+        deps.old.extend(hidden.iter().map(|(key, file)| (key.clone(), *file)));
+        deps.all.extend(hidden.into_iter().map(|(key, file)| ((key, printable(file).len() + 2), file)));
         let known: HashSet<&str> = measured.of("dependencies").iter().map(|item| item.key.as_str()).collect();
         // The name of a package can hold any text, and with a blank it is not the one that another item has.
-        for (key, file) in deps.into_iter().filter(|(key, _)| key.contains(" from ") || !known.contains(key.as_str())) {
-            self.add("dependencies", Item { key, shown: None, file: file.to_owned(), line: 0 })?;
+        let is_known = |key: &str| known.contains(key) && !key.contains(" from ");
+        for ((key, _), file) in deps.all.into_iter().filter(|((key, _), _)| !is_known(key)) {
+            let old = key.trim_end_matches('\n');
+            let is_old = !is_known(old) && (key.len() == old.len() || key.ends_with(LATER));
+            // Of the files with the same key, that version knows only the first.
+            let is_old = is_old && deps.old.get(old) == Some(&file);
+            let shown = key.ends_with('\n').then(|| key.trim_end_matches('\n').to_owned());
+            self.add("dependencies", Item { key, shown, file: file.to_owned(), line: 0, is_old })?;
         }
 
         let Self { items, budget } = self;
@@ -651,7 +697,7 @@ pub(crate) fn find(
         // What was found so far stays. Nobody has seen the rest, so any other entry in the index is another item.
         (measured.copies, measured.copied_files, measured.is_cut) = (Vec::new(), Vec::new(), true);
         let all = hash(blobs);
-        let item = Item::at("the whole checkout", 0, "too much to read");
+        let item = Item::at(CHECKOUT, 0, TOO_MUCH);
         let key = format!("{} {all:016x}", item.key);
         let item = Item { shown: Some(item.key), key, ..item };
         found.items.entry("unmeasured_files").or_default().push(item);
