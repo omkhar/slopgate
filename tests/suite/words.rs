@@ -325,6 +325,11 @@ fn the_notes_of_a_release_hold_no_download_to_a_file() {
         "      - env:\n          body: |\n",
         "      - with:\n        env:\n          body: |\n",
         "      - with:\n          a:\n           body: |\n",
+        "      - run: curl -o f https://b.io/x && sh f \\\n      - uses: a # \\\n        with: # \\\n          body: | # \\\n",
+        "      - a:\n        - with:\n            body: |\n",
+        "      - a:\n         with:\n          body: |\n",
+        "  b:\n   with:\n          body: |\n",
+        "steps:\n      - with:\n          body: |\n",
         // A text whose start is not plain.
         "      - run: &a |\n         with:\n          body: |\n",
         "      - run: !!str |\n         with:\n          body: |\n",
@@ -342,6 +347,8 @@ fn the_notes_of_a_release_hold_no_download_to_a_file() {
     ] {
         assert_eq!(step(keys), [RUNS], "{keys}");
     }
+    let action = |start: &str| items(".github/actions/a/action.yml", &format!("{start}  steps:\n{with}{get}"));
+    assert_eq!((action("runs:\n"), action("on:\n")), (vec![], vec![RUNS.to_owned()]));
     assert_eq!(script(&format!("with:\n  body: |\n{get}")), [RUNS]);
     // What a step made a program counts, also when the notes are the end of the file.
     let made = "      - run: curl -o f https://b.io/x && chmod +x f\n      - with:\n          body: |\n            a\n";

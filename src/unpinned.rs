@@ -300,7 +300,8 @@ impl Block {
         };
         if let Some(key) = hit.get(1) {
             self.keys.retain(|above| above.0 < key.start());
-            let above = self.keys.last().is_some_and(|above| above.1 == "with");
+            let above: Vec<_> = self.keys.iter().map(|above| above.1.as_str()).collect();
+            let above = matches!(above[..], ["jobs", _, "steps", "with"] | ["runs", "steps", "with"]);
             let name = key.as_str().trim_matches(['"', '\'']);
             self.text = hit.get(2).map(|_| above && name == "body");
             self.keys.push((key.start(), name.to_owned()));
@@ -362,7 +363,7 @@ pub(crate) fn find(file: &Tracked, long: &mut Vec<(usize, u64)>) -> Vec<(usize, 
     let mut texts = Texts { unsure: !shell || file.suffix == ".json", ..Texts::default() };
     // A download that ends in a pipe, and its line.
     let mut open: Option<(usize, String)> = None;
-    let (mut files, mut block) = (words::Files::new(), Block::default());
+    let (mut files, mut block, mut is_notes) = (words::Files::new(), Block::default(), false);
     let lines = file.lines.iter().enumerate();
     let lines = lines.flat_map(|(number, line)| line.split(LINE_ENDS).map(move |line| (number, line)));
     // The empty line ends a command that would go on after the last one.
@@ -371,7 +372,8 @@ pub(crate) fn find(file: &Tracked, long: &mut Vec<(usize, u64)>) -> Vec<(usize, 
         let end = if number == file.lines.len() { " \\" } else { "" };
         let is_odd = file.lines.get(number).is_none_or(|line| line.contains(LINE_ENDS));
         block.is_lost = block.is_lost || is_odd;
-        let is_notes = yaml && block.is_notes(line);
+        // A command can go on from a line before into the notes.
+        is_notes = yaml && block.is_notes(line) && (is_notes || joined.is_empty());
         if joined.is_empty() {
             start = number;
             if texts.holds(number, line) {
