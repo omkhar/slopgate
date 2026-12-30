@@ -158,6 +158,15 @@ fn a_change_of_a_base_that_ends_the_budget_can_hide_a_gate_that_went() {
     repo.write(".github/tests/a.bin", "x\n");
     repo.git(&["add", "-A"]);
     assert_eq!(failing(&cut, &read(0), &["unmeasured_files"]), (false, true));
+    // A line that nobody could read says nothing about the gate when it goes, also from such a base.
+    for name in ["b.py", "c.py"] {
+        repo.write(name, &"x".repeat(5000));
+    }
+    repo.git(&["add", "-A"]);
+    let both = (0..100).map(|step| read(step * 10)).find(|side| keys(side, "unmeasured_files").len() == 2);
+    let both = both.expect("the budget ends after the line");
+    let report = gate::compare(&both, &head, &BTreeSet::new(), &["gate_workflow"]).report;
+    assert!(report.contains(&format!("removed {TOO_MUCH}")) && !report.contains(".py"), "{report}");
     // A checkout that is too much to read now does not say that anything went.
     assert_eq!(failing(&head, &read(0), &["unmeasured_files"]), (true, false));
 }
