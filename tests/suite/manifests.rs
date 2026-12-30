@@ -725,3 +725,40 @@ fn an_option_in_a_variable_pays_for_no_replaced_module() {
     assert_eq!(keys(&before, "dependencies"), [format!("{folder}/requirements.txt: pip:not written out ${{X}}`")]);
     assert_eq!(failing(&before, &after), ["dependencies"]);
 }
+
+#[test]
+fn a_text_in_a_step_pays_for_no_image_of_a_job() {
+    let job = |id: &str, image: &str| {
+        format!("on: push\njobs:\n  {id}:\n    container:\n      image: {image}\n    steps:\n      - run: make\n")
+    };
+    let step =
+        |text: &str| format!("runs:\n  using: composite\n  steps:\n    - shell: bash\n      run: |\n        {text}\n");
+    let name = ".github/workflows/a.yml";
+    for workflow in [job("c", "${{ format(1,? x) }}"), job("\"a,? b\"", "|\n        x")] {
+        let before = measured(&[(name, &workflow)]);
+        let all = keys(&before, "dependencies");
+        let item = all.iter().find(|item| !item.contains('"')).expect("an image");
+        let (start, end) = item.trim_start_matches("action:").rsplit_once(' ').expect("a blank");
+        let after = measured(&[(name, &workflow), ("tool/action.yml", &step(&format!("{start}\n        {end}")))]);
+        assert_eq!(keys(&after, "dependencies").iter().filter(|key| *key == item).count(), 2, "{item}");
+        assert_eq!(failing(&before, &after), ["dependencies"]);
+    }
+}
+
+#[test]
+fn an_odd_folder_pays_for_no_source_of_another_file() {
+    let odd = ("a/pyproject.toml: pip:x from git b/requirements.txt", "\"--index-url\" https://e.io/x\n");
+    let source = "[tool.uv.sources]\nx = { git = \"b/requirements.txt: pip:other index https://e.io/x\" }\n";
+    let read = |text| measured(&[odd, ("a/pyproject.toml", text)]);
+    assert_eq!(failing(&read("[project]\nname = \"n\"\n"), &read(source)), ["dependencies"]);
+    // Here both items have the same text, and only the end of the name differs.
+    let odd = ("go.mod: go:a from `x/requirements.txt", "--index-url https://e.io/x`\n");
+    let read = |text| measured(&[odd, ("go.mod", text)]);
+    let after = read("module m\nreplace a => `x/requirements.txt: pip:index https://e.io/x`\n");
+    let both = keys(&after, "dependencies");
+    assert!(both.len() == 2 && both[0] == both[1], "{both:?}");
+    assert_eq!(failing(&read("module m\n"), &after), ["dependencies"]);
+    // The same when the one goes and the other comes.
+    let after = measured(&[("go.mod", "module m\nreplace a => `x/requirements.txt: pip:index https://e.io/x`\n")]);
+    assert_eq!(failing(&read("module m\n"), &after), ["dependencies"]);
+}

@@ -428,7 +428,9 @@ fn dependencies(file: &Tracked, odd: Option<&[String]>) -> Vec<String> {
     });
     // The image that an action itself runs in.
     let own = if ACTION_FILE.is_match(&file.name) { own_images(&file.lines) } else { Vec::new() };
-    found.chain(known.into_iter().flatten()).chain(images).chain(own).collect()
+    // A step can hold any text, but no end of a line, so none of them is the image of a job.
+    let images = images.chain(own).map(|image| image + "\n");
+    found.chain(known.into_iter().flatten()).chain(images).collect()
 }
 
 /// Whether copies in this file count. Samples that tests read look alike on purpose.
@@ -475,7 +477,7 @@ impl Found {
         &mut self,
         file: &'a Tracked,
         blob: &str,
-        deps: &mut BTreeMap<String, &'a str>,
+        deps: &mut BTreeMap<(String, usize), &'a str>,
         pins: &mut Vec<manifest::Pin>,
     ) -> Option<()> {
         let late = file.kind == Kind::Late;
@@ -487,12 +489,15 @@ impl Found {
         let lines = if odd.is_some() { Cow::Owned(split(&['\r'])) } else { Cow::Borrowed(&file.lines[..]) };
         if !late && file.kind != Kind::Test {
             for dep in dependencies(file, odd.as_deref()) {
-                // The name of a file or of a module can hold the text of any item, but no older item has the end of a line.
-                let is_newer = dep.starts_with(manifest::IN_PARTS) || dep.starts_with("action:an image of the job ");
-                let end = if is_newer { "\n" } else { "" };
-                let key = if dep.starts_with("action:") { dep } else { format!("{}: {dep}", file.name) };
+                // The end of a line marks a newer item, because an older one can hold any other text.
+                let end = if dep.ends_with('\n') { "\n" } else { "" };
+                let dep = dep.trim_end_matches('\n');
+                let name =
+                    if dep.starts_with("action:") { String::new() } else { format!("{}: ", printable(&file.name)) };
+                let key = format!("{name}{}{end}", printable(dep));
                 self.budget.keep(100 + key.len())?;
-                deps.entry(printable(&key) + end).or_insert(&file.name);
+                // Another file can make the same key when its name holds a part of this text.
+                deps.entry((key, name.len())).or_insert(&file.name);
             }
             let new = manifest::pins(&file.name, &lines);
             self.budget.keep(new.iter().map(|pin| 300 + 2 * (pin.action.len() + file.name.len())).sum())?;
@@ -585,7 +590,7 @@ impl Found {
             }
         }
         let files = &*files;
-        let mut deps: BTreeMap<String, &str> = BTreeMap::new();
+        let mut deps: BTreeMap<(String, usize), &str> = BTreeMap::new();
         for file in files {
             self.in_file(
                 file,
@@ -594,10 +599,14 @@ impl Found {
                 &mut measured.pins,
             )?;
         }
-        deps.extend(manifest::go_hidden(files, &self.budget)?);
+        let hidden = manifest::go_hidden(files, &self.budget)?;
+        deps.extend(hidden.into_iter().map(|(key, file)| ((key, printable(file).len() + 2), file)));
         let known: HashSet<&str> = measured.of("dependencies").iter().map(|item| item.key.as_str()).collect();
         // The name of a package can hold any text, and with a blank it is not the one that another item has.
-        for (key, file) in deps.into_iter().filter(|(key, _)| key.contains(" from ") || !known.contains(key.as_str())) {
+        for ((key, _), file) in deps {
+            if known.contains(key.as_str()) && !key.contains(" from ") {
+                continue;
+            }
             let shown = key.strip_suffix('\n').map(str::to_owned);
             self.add("dependencies", Item { key, shown, file: file.to_owned(), line: 0 })?;
         }

@@ -45,18 +45,18 @@ pub struct Verdict {
 
 /// The items of `ours` that `theirs` does not have, counting copies.
 fn minus<'a>(ours: &'a [Item], theirs: &[Item]) -> Vec<&'a Item> {
-    let mut left: HashMap<&str, usize> = HashMap::new();
+    let mut left: HashMap<(&str, usize), usize> = HashMap::new();
     for item in theirs {
-        *left.entry(&item.key).or_default() += 1;
+        *left.entry(item.identity()).or_default() += 1;
     }
-    let unmatched = |item: &&Item| match left.get_mut(item.key.as_str()) {
-        Some(count) if *count > 0 => {
-            *count -= 1;
-            false
+    let mut found = Vec::new();
+    for item in ours {
+        match left.get_mut(&item.identity()) {
+            Some(count) if *count > 0 => *count -= 1,
+            _ => found.push(item),
         }
-        _ => true,
-    };
-    ours.iter().filter(unmatched).collect()
+    }
+    found
 }
 
 /// The lines of the copies that the change made. Tests may repeat what they repeated before, and a line that the change

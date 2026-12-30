@@ -145,7 +145,7 @@ fn printable(text: &str) -> String {
     text.replace(char::is_control, " ")
 }
 
-/// One thing that a metric counts. Two items are the same thing when their keys are equal.
+/// One thing that a metric counts. Two items are the same thing when their keys are equal and name the same file.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Item {
     pub key: String,
@@ -165,6 +165,12 @@ impl Item {
     /// The item of a file that should be read and is not.
     fn unread(file: &str) -> Self {
         Self::at(file, 0, "cannot be read")
+    }
+
+    /// The key and where the name of its file ends in it, so that no name of another file makes the same item.
+    fn identity(&self) -> (&str, usize) {
+        let file = printable(&self.file);
+        (&self.key, if self.key.starts_with(&file) { file.len() } else { 0 })
     }
 
     /// What a report shows.
