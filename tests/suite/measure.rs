@@ -701,14 +701,46 @@ fn a_manifest_that_the_archive_rewrites_is_counted() {
             ("ci/setup/requirements.txt", "a # $Format:%n evil$\n"),
             ("plain/action.yml", "steps:\n  - run: x\n"),
             ("version.py", "commit = \"$Format:%H$\"\n"),
+            ("tools/run.sh", "echo # $Format:%B$\n"),
+            ("tools/run.bash", "echo # $Format:%B$\n"),
+            ("tools/plain.sh", "echo\n"),
+            (".github/actions/a/run.py", "x = 1  # $Format:%B$\n"),
         ]
     };
     let head = measured(&files("* export-subst\n"));
-    let expected = ["ci/setup/action.yml: cannot be read", "ci/setup/requirements.txt: cannot be read"];
-    assert_eq!(keys(&head, "unmeasured_files"), expected);
+    let expected = [
+        ".github/actions/a/run.py",
+        "ci/setup/action.yml",
+        "ci/setup/requirements.txt",
+        "tools/run.bash",
+        "tools/run.sh",
+    ];
+    assert_eq!(keys(&head, "unmeasured_files"), expected.map(|name| format!("{name}: cannot be read")));
     // The rest of the text is still read, and without the attribute git changes nothing.
     assert_eq!(keys(&head, "dependencies"), ["ci/setup/requirements.txt: pip:a"]);
     assert_eq!(keys(&measured(&files("* -export-subst\n")), "unmeasured_files"), [] as [&str; 0]);
+}
+
+#[test]
+fn a_pointer_of_git_lfs_in_place_of_a_file_that_is_read_is_counted() {
+    let pointer =
+        |oid: &str| format!("version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize 9\n", oid.repeat(64));
+    for name in
+        ["run.sh", "tests/test_a.py", "go.mod", "package.json", ".github/actions/a/helper", ".github/tests/a.pl"]
+    {
+        let sides = ["x\n", &pointer("a"), &pointer("b"), &format!("\u{a0}\n{}", pointer("a"))]
+            .map(|text| measured(&[(name, text)]));
+        let [plain, one, two, blank] = &sides;
+        for (base, head) in [(plain, one), (one, two), (plain, blank)] {
+            assert!(failing(base, head).contains(&"unmeasured_files"), "{name}");
+        }
+        assert_eq!(failing(one, one), [""; 0], "{name}");
+    }
+    let (plain, one) = (measured(&[("a.json", "{}\n"), ("a.png", "x\n")]), pointer("a"));
+    assert_eq!(failing(&plain, &measured(&[("a.json", &one), ("a.png", &one)])), [""; 0], "data");
+    // Git LFS reads no pointer that is longer.
+    let late = format!("{}{one}", "\n".repeat(1024));
+    assert_eq!(keys(&measured(&[("a.sh", &late)]), "unmeasured_files"), [""; 0]);
 }
 
 #[test]

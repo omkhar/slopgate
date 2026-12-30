@@ -17,5 +17,7 @@ mod idle;
 mod manifests;
 mod measure;
 mod pipeline;
+mod places;
 mod speed;
 mod unpinned;
+mod words;

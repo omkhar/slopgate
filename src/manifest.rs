@@ -7,7 +7,14 @@ use std::{
 
 use toml::{Table, Value};
 
-use crate::{Item, Kind, LATER, Tracked, budget::Budget, hash, piece::LIMIT, printable};
+use crate::{
+    Item, Kind, LATER, Tracked,
+    budget::Budget,
+    digest, hash,
+    more::{LINE_ENDS, unescaped},
+    piece::LIMIT,
+    printable,
+};
 
 // The key can be quoted and can sit in a flow mapping. A container image is an action too.
 re!(
@@ -23,8 +30,13 @@ pattern!(
     USES_KEY,
     concat!(
         r#"(?:^\s*(?:-\s+)*|[\[{,]\s*)(?:[&!](?:<[^>\s"]*>|[^\s{}\[\],"]*)\s+)*"#,
-        r#"(?:["']?uses["']?\s*:(?:\s|$)|\?(?:\s|$)|\*[\w.-]+\s*:(?:\s|$)|"[^"]*\\(?:[^"]*"\s*:|$))"#
+        r#"(?:["']?uses["']?\s*:(?:\s|$)|["']uses["']\s*:|\?(?:\s|$)|\*[\w.-]+\s*:(?:\s|$)|"[^"]*\\(?:[^"]*"\s*:|$))"#
     )
+);
+// GitHub reads a text in an expression as the key itself. In quotes and brackets it can go on in the next line.
+pattern!(
+    EXPRESSION_KEY,
+    r#"(?:^\s*(?:-\s+)*|[\[{,]\s*)(?:[&!]\S*\s+)*(?:["']?\$\{\{\s*'[^}]*\}\}["']?\s*:|["']\$\{\{[^}]*$)"#
 );
 // What follows the name of an action.
 pattern!(REFERENCE, r#"^[^\s"',}]+"#);
@@ -44,12 +56,26 @@ pattern!(REVISION, r"\.git@[^@]*$|@[^@/]*$");
 pattern!(OPTION_ADDRESS, r"^\s*-(?:-[\w-]+|\w)[\s=]*([A-Za-z][\w+.-]*://\S+)");
 pattern!(ANY_OPTION, r"(?:^|\s)-(?:-[\w-]+|\w)[\s=]*([A-Za-z][\w+.-]*://\S+)");
 pattern!(VERSION, r"\d+(?:\.\d+)+[\w.+-]*");
+// Another list of requirements, or the file from which the image of an action is built. What names no file does no harm.
+pattern!(LIST, r"(?:^|\s)-(?:[rc]|-req\w*|-con\w*)[\s=]*([^\s=]\S*)");
+pattern!(BUILT, r#"^\s*["']?image["']?\s*:\s+["']?([\w./-]+)["']?\s*(?:#.*)?$"#);
+// What says in a table of TOML that a package, or a registry, is not the usual one of this name.
+pattern!(
+    SOURCE_KEY,
+    r"^(?:git|path|url|registry|registry-index|index|package|source|replace-with|directory|local-registry|default)$"
+);
+// An image in a Dockerfile, and the name of a stage, which is no image.
+pattern!(FROM, r"(?i)^\s*(?:from\s+(?:--\S+\s+)*(\S+)(?:\s+as\s+(\S+))?|copy\s.*?--from=(\S+))");
+// A line without quotes that sets a registry of npm or has an address, and one that sets the usual registry.
+pattern!(REGISTRY, r"(?i)registry\w*\s*[=:]\s*\S|://");
+pattern!(USUAL, r"https://registry\.(?:npmjs\.org|yarnpkg\.com)/?$");
 re!(SEPARATORS, r"[-_.]+");
 
 const NPM_KEYS: [&str; 4] = ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"];
 const CARGO_KEYS: [&str; 3] = ["dependencies", "dev-dependencies", "build-dependencies"];
-/// What says in the table of a package that it is not the one of this name in the usual registry.
-const SOURCE_KEYS: [&str; 7] = ["git", "path", "url", "registry", "registry-index", "index", "package"];
+/// Stand for the name of a file that another one names. No tracked file has a name that starts so.
+const LISTED: &str = "/requirements.txt";
+const DOCKERFILE: &str = "/Dockerfile";
 
 /// The normalised (PEP 503) name that a requirement line names; a URL or a VCS line names none.
 fn pip(spec: &str) -> Option<String> {
@@ -211,9 +237,9 @@ fn table_sources<'a>(kind: &str, of: impl Iterator<Item = (&'a String, &'a Value
     for (name, value) in of {
         // One package can have a list of them, each for another system.
         for value in value.as_array().map_or(std::slice::from_ref(value), Vec::as_slice) {
-            for key in SOURCE_KEYS {
-                let source = value.get(key).and_then(Value::as_str);
-                found.extend(source.map(|source| format!("{kind}:{} from {key} {}", word(name), origin(source))));
+            for (key, source) in entries(Some(value)).filter(|(key, _)| SOURCE_KEY.is_match(key)) {
+                let source = source.as_str().map(origin);
+                found.extend(source.map(|source| format!("{kind}:{} from {key} {source}", word(name))));
             }
         }
     }
@@ -222,24 +248,104 @@ fn table_sources<'a>(kind: &str, of: impl Iterator<Item = (&'a String, &'a Value
 
 /// The dependencies of a manifest that do not come from the usual registry, each with its source.
 fn sources(base: &str, text: &str) -> Option<BTreeSet<String>> {
+    // Only a newer kind of item ends as a line does, and a name or an address can hold such an end.
+    let newer = |source: String| printable(&source) + "\n";
     if base == "package.json" {
         let data: serde_json::Value = serde_json::from_str(text).ok()?;
         let overrides = [&data["overrides"], &data["resolutions"], &data["pnpm"]["overrides"]];
-        let mut found = BTreeSet::new();
-        NPM_KEYS.iter().map(|key| &data[key]).chain(overrides).for_each(|of| npm_sources("", of, &mut found));
-        return Some(found);
+        let (mut found, mut others) = (BTreeSet::new(), BTreeSet::new());
+        NPM_KEYS.iter().for_each(|key| npm_sources("", &data[key], &mut found));
+        overrides.into_iter().for_each(|of| npm_sources("", of, &mut others));
+        return Some(found.iter().map(|source| printable(source)).chain(others.into_iter().map(newer)).collect());
     }
     let data: Table = text.parse().ok()?;
-    if base == "Cargo.toml" {
+    if base != "pyproject.toml" {
         let patches = members(data.get("patch")).flat_map(|of| entries(Some(of)));
-        return Some(table_sources("cargo", crates(&data).chain(patches).chain(entries(data.get("replace")))));
+        let named = ["replace", "source", "registries"].into_iter().flat_map(|key| entries(data.get(key)));
+        let usual = data.iter().filter(|(key, _)| *key == "registry");
+        let others = table_sources("cargo", patches.chain(named).chain(usual)).into_iter().map(newer);
+        let found = table_sources("cargo", crates(&data));
+        return Some(found.iter().map(|source| printable(source)).chain(others).collect());
     }
-    let uv = data.get("tool").and_then(|tool| tool.get("uv")?.get("sources"));
-    let mut found = table_sources("pip", entries(uv));
-    found.extend(requires(&data)?.filter_map(|spec| {
+    let tool = |name: &str, key: &str| data.get("tool").and_then(|tool| tool.get(name)?.get(key));
+    let mut found = table_sources("pip", entries(tool("uv", "sources")));
+    found.extend(requires(&data).into_iter().flatten().filter_map(|spec| {
         let (name, address) = spec.split_once('@')?;
         Some(format!("{} from {}", pip(name)?, origin(address.split_whitespace().next()?)))
     }));
+    let mut found: BTreeSet<String> = found.iter().map(|source| printable(source)).collect();
+    let groups = members(tool("poetry", "group")).map(|group| group.get("dependencies"));
+    let groups = groups.chain([tool("poetry", "dependencies"), tool("poetry", "dev-dependencies")]);
+    let poetry: Vec<_> = groups.flat_map(entries).filter(|(name, _)| *name != "python").collect();
+    found.extend(poetry.iter().filter_map(|(name, _)| Some(newer(format!("{} of Poetry", pip(name)?)))));
+    found.extend(table_sources("poetry", poetry.into_iter()).into_iter().map(newer));
+    for index in tool("poetry", "source").and_then(Value::as_array).into_iter().flatten() {
+        let text = |key| index.get(key).and_then(Value::as_str);
+        let named = |url| format!("poetry:index {} {}", word(text("name").unwrap_or("")), origin(url));
+        found.extend(text("url").map(named).map(newer));
+    }
+    Some(found)
+}
+
+/// The registries in the settings of npm or Yarn. The blanks before a key of YAML tell whether it is for one scope or for all.
+fn registries(lines: &[String]) -> BTreeSet<String> {
+    let lines = lines.iter().filter(|line| !line.trim_start().starts_with(['#', ';']));
+    let bare = lines.map(|line| unescaped(uncommented(line)).replace(['"', '\'', '\\'], ""));
+    let set = bare.filter(|line| REGISTRY.is_match(line) && !USUAL.is_match(line.trim_end()));
+    set.map(|line| format!("npm:index {}\n", origin(line.trim_end()))).collect()
+}
+
+/// An image without its tag and its digest.
+pub(crate) fn untagged(image: &str) -> &str {
+    let name = image.split('@').next().unwrap_or_default();
+    let tag = name.rfind('/').unwrap_or(0);
+    name[tag..].find(':').map_or(name, |at| &name[..tag + at])
+}
+
+/// The images of a Dockerfile, without the stages before them.
+fn images(lines: &[String]) -> BTreeSet<String> {
+    let (mut stages, mut found) = (BTreeSet::from(["scratch".to_owned()]), BTreeSet::new());
+    for hit in lines.iter().filter_map(|line| FROM.captures(line)) {
+        let image = hit.get(1).or(hit.get(3)).map_or("", |image| image.as_str());
+        if !stages.contains(&image.to_lowercase()) && image.parse::<usize>().is_err() {
+            found.insert(format!("docker:{}\n", untagged(image)));
+        }
+        stages.extend(hit.get(2).map(|stage| stage.as_str().to_lowercase()));
+    }
+    found
+}
+
+/// The files that a list of requirements or an action names, each with the names that `more` reads it by besides its own.
+pub(crate) fn listed(files: &[Tracked], budget: &Budget) -> Option<HashMap<String, BTreeSet<&'static str>>> {
+    let mut named: HashMap<&str, Vec<&Tracked>> = HashMap::new();
+    files.iter().for_each(|file| named.entry(&file.name).or_default().push(file));
+    let mut found: HashMap<String, BTreeSet<&'static str>> = HashMap::new();
+    let first = files.iter().filter(|file| file.kind != Kind::Test);
+    let mut open: Vec<(&Tracked, &str)> = first.map(|file| (file, file.name.as_str())).collect();
+    while let Some((file, role)) = open.pop() {
+        let (pattern, role) = match role.rsplit('/').next() {
+            Some("action.yml" | "action.yaml") => (&BUILT, DOCKERFILE),
+            _ if REQUIREMENTS_FILE.is_match(role) => (&LIST, LISTED),
+            _ => continue,
+        };
+        let folder = file.name.rsplit_once('/').map_or("", |(folder, _)| folder);
+        let lines = file.lines.iter().flat_map(|line| line.split(LINE_ENDS));
+        for line in lines.filter(|line| !line.starts_with('#')) {
+            let bare = uncommented(line).replace(['"', '\''], "");
+            let Some(hit) = pattern.captures(&bare) else { continue };
+            budget.work(100 + 3 * folder.len())?;
+            let mut path = folder.to_owned();
+            for part in hit[1].split('/').filter(|part| !matches!(*part, "" | ".")) {
+                if part == ".." { path.truncate(path.rfind('/').unwrap_or(0)) } else { path = path + "/" + part }
+            }
+            let path = path.trim_start_matches('/');
+            if let Some(next) = named.get(path)
+                && found.entry(path.to_owned()).or_default().insert(role)
+            {
+                open.extend(next.iter().map(|file| (*file, role)));
+            }
+        }
+    }
     Some(found)
 }
 
@@ -273,6 +379,11 @@ pub(crate) fn is_manifest(name: &str) -> bool {
     named || REQUIREMENTS_FILE.is_match(name) || is_workflow(name, base)
 }
 
+/// Whether this is a manifest of a type that version 2.1.0 does not read.
+pub(crate) fn is_late(name: &str) -> bool {
+    name.rsplit('/').next() == Some("go.work")
+}
+
 /// Whether a `package.json` can be read. Another program may accept what does not parse here, so nothing is known of it.
 pub(crate) fn is_readable(name: &str, lines: &[String]) -> bool {
     name.rsplit('/').next() != Some("package.json") || npm(&lines.join("\n")).is_some()
@@ -282,14 +393,27 @@ pub(crate) fn is_readable(name: &str, lines: &[String]) -> bool {
 /// no name of an action has one.
 fn unnamed(lines: &[String]) -> BTreeSet<String> {
     let mut found = BTreeSet::new();
+    let key = lines.iter().find(|line| line.contains("${{") && EXPRESSION_KEY.is_match(line));
+    found.extend(key.map(|line| format!("action:a key is an expression {} {}\n", line.trim(), digest(lines))));
     for (number, line) in lines.iter().enumerate() {
-        if USES_KEY.find_iter(line).count() > ACTION.find_iter(line).count() && !LOCAL_USE.is_match(line) {
+        if !line.contains("uses") && !line.contains(['?', '*', '\\']) {
+            continue;
+        }
+        let mut named = ACTION.find_iter(line).map(|hit| hit.start()).peekable();
+        let mut unnamed = |at: usize| {
+            while named.next_if(|start| *start < at).is_some() {}
+            named.peek() != Some(&at)
+        };
+        if USES_KEY.find_iter(line).any(|hit| unnamed(hit.start())) && !LOCAL_USE.is_match(line) {
             let next = lines[number + 1..].iter().map(|line| line.trim()).find(|line| !line.is_empty());
             found.insert(format!("action:{} {}", line.trim(), next.unwrap_or_default()));
         }
     }
     found
 }
+
+/// The action of the gate itself.
+pub(crate) const GATE: &str = "omkhar/slopgate";
 
 /// The use of an action at a commit, a tag or a branch.
 #[derive(Debug)]
@@ -304,6 +428,8 @@ pub(crate) struct Pin {
     pub file: Rc<str>,
     /// What a report shows when this is a decision.
     pub item: Item,
+    /// The same for the first use of the gate in a file, when its version goes down or is lost.
+    pub lower: Option<Box<Item>>,
 }
 
 /// The versions that a comment names. A date is none, and a word like `release-v1.2.0` ends in one.
@@ -321,7 +447,7 @@ fn versions(comment: &str) -> Rc<[String]> {
 
 /// The actions that a workflow or an action uses, but not those in the checkout and no images.
 pub(crate) fn pins(name: &str, lines: &[String]) -> Vec<Pin> {
-    let (mut found, file) = (Vec::new(), Rc::from(name));
+    let (mut found, mut told, file) = (Vec::new(), false, Rc::from(name));
     if !is_workflow(name, name.rsplit('/').next().unwrap_or(name)) {
         return found;
     }
@@ -336,8 +462,13 @@ pub(crate) fn pins(name: &str, lines: &[String]) -> Vec<Pin> {
                 true => format!("action:{action} is at another commit, and its version is not new"),
                 false => format!("action:{action} was at a full commit and is at {reference}"),
             };
+            let action = action.to_lowercase();
+            let is_first = action == GATE && !std::mem::replace(&mut told, true);
+            let lower =
+                || Box::new(Item::at(name, number + 1, "action:the version of the gate goes down or is not known"));
             found.push(Pin {
-                action: action.to_lowercase(),
+                lower: is_first.then(lower),
+                action,
                 reference: if is_commit { reference.to_lowercase() } else { reference.to_owned() },
                 is_commit,
                 versions: Rc::clone(&versions),
@@ -397,11 +528,15 @@ pub(crate) fn more(name: &str, lines: &[String]) -> BTreeSet<String> {
         Some(format!("pip:{address}{}", climbing(revision).replacen('#', " #", 1)))
     };
     match base {
-        "go.mod" => [required, replaced].into_iter().flat_map(|read| go_mod(lines, go_words, read)).collect(),
-        // A name or an address in them can hold the end of a line, which marks an item of another kind.
-        "package.json" | "pyproject.toml" | "Cargo.toml" => {
-            sources(base, &lines.join("\n")).into_iter().flatten().map(|source| printable(&source)).collect()
+        "go.mod" | "go.work" => {
+            [required, replaced].into_iter().flat_map(|read| go_mod(lines, go_words, read)).collect()
         }
+        "package.json" | "pyproject.toml" | "Cargo.toml" => sources(base, &lines.join("\n")).unwrap_or_default(),
+        ".npmrc" | ".yarnrc" | ".yarnrc.yml" => registries(lines),
+        "config" | "config.toml" if name.strip_suffix(base).is_some_and(|folder| folder.ends_with(".cargo/")) => {
+            sources(base, &lines.join("\n")).unwrap_or_default()
+        }
+        _ if name == DOCKERFILE => images(lines),
         _ if REQUIREMENTS_FILE.is_match(name) => {
             let option = |line: &String| Some(format!("pip:index {}", origin(&OPTION_ADDRESS.captures(line)?[1])));
             let mut found: BTreeSet<String> =

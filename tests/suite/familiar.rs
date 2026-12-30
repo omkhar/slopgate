@@ -65,9 +65,26 @@ fn a_use_that_does_not_name_its_action_in_its_line_is_asked_about() {
         "      - {!<tag:yaml.org,2002:str> uses: x}\n",
         "      - &a !!str uses: x\n",
         "    steps: [uses: x]\n",
+        "      - {\"uses\":!!str evil/x@v1}\n",
+        "      - {\"uses\":*V}\n",
+        "      - {'uses':&a \"evil/x@v1\"}\n",
+        "      - {\"uses\":\"\\x65vil/x\\x40v1\"}\n",
+        "      - {uses: *V, name: \"{uses:known/x@v1\"}\n",
     ] {
         assert_eq!(added_step(step), ["dependencies"], "{step}");
     }
+    // A use in a name does not stand for the one beside it.
+    let two = |more: &str| workflow(&format!("      - uses: known/x@v1\n{more}"));
+    let hidden = "      - {uses: *V, name: \"{uses:known/x@v1\"}\n";
+    assert_eq!(stops(&[(CI, &two(""))], &[(CI, &two(hidden))]), ["dependencies"]);
+    assert_eq!(added_step("      - {\"uses\":\"known/x@v1\"}\n"), ["dependencies"]);
+    assert_eq!(
+        keys(&measured(&[(CI, &two("      - {\"uses\":\"known/x@v1\"}\n"))]), "dependencies"),
+        ["action:known/x"]
+    );
+    // Two uses in one line, each with its name.
+    let both = workflow("    steps: [{uses: known/x@v1}, {uses: known/y@v1}]\n");
+    assert_eq!(keys(&measured(&[(CI, &both)]), "dependencies"), ["action:known/x", "action:known/y"]);
     let of = |name: &str| workflow(&format!("      - uses:\n          {name}@v1\n"));
     assert_eq!(keys(&measured(&[(CI, &of("evil/x"))]), "dependencies"), ["action:- uses: evil/x@v1"]);
     let two = format!("jobs: {{a: {{steps: [{{uses: known/x@{SHA}}}, {{uses:\n  evil/x@v1}}]}}}}\n");
@@ -80,6 +97,37 @@ fn a_use_that_does_not_name_its_action_in_its_line_is_asked_about() {
     for text in ["**Note**: x", "*) : ;;", "\"a\" \\", "echo \"a: b\"", "[ -n \"$a\" ]", "{ a; }", "- a, \"b\""] {
         let step = format!("      - run: |\n          {text}\n          true\n");
         assert_eq!(added_step(&step), NONE, "{step}");
+    }
+}
+
+#[test]
+fn a_key_that_is_an_expression_is_asked_about() {
+    for text in [
+        "      - ${{ 'uses' }}: evil/x@v1\n",
+        "      - '${{ ''uses'' }}': evil/x@v1\n",
+        "      - {\"${{'uses'}}\":evil/x@v1}\n",
+        "      - {name: x, &a \"${{ 'uses' }}\": evil/x@v1}\n",
+        "      - {\"${{\n          'uses' }}\": evil/x@v1}\n",
+        "      - {\"${{ 'uses'\n          }}\": evil/x@v1}\n",
+        "    ${{ 'container' }}: evil\n",
+        "    ${{ 'services' }}:\n      a:\n        image: evil\n",
+        "  b:\n    ${{ 'uses' }}: evil/x/.github/workflows/y.yml@v1\n",
+    ] {
+        assert_eq!(added_step(text), ["dependencies"], "{text}");
+        // What it means can stand anywhere in the file.
+        let (base, head) = (workflow(text), workflow(text).replace("make", "test"));
+        assert_eq!(stops(&[(CI, &base)], &[(CI, &head)]), ["dependencies"], "{text}");
+    }
+    let action = |step: &str| format!("runs:\n  using: composite\n  steps:\n    - {step}\n");
+    let (name, plain) = (".github/actions/x/action.yml", action("run: make"));
+    assert_eq!(stops(&[(name, &plain)], &[(name, &action("${{ 'uses' }}: evil/x@v1"))]), ["dependencies"]);
+    for text in [
+        "      - run: echo ${{ 'a' }}:b\n",
+        "      - run: |\n          ${{ matrix.a }}: b\n          \"${{ matrix.a }}\": b\n",
+        "      - if: ${{ a == 'b' }}\n        run: x\n",
+        "      - run: x\n        env: {A: \"${{ 'b' }}\"}\n",
+    ] {
+        assert_eq!(added_step(text), NONE, "{text}");
     }
 }
 
@@ -130,6 +178,16 @@ fn a_new_kind_of_item_pays_only_for_its_own_kind() {
 }
 
 #[test]
+fn quoted_names_that_could_be_the_gate_are_one_item() {
+    let name = "    name: 'slop${{ ''}}'' && ''gate'' }}'\n    steps:\n      - run: make\n";
+    let text = format!("on: push\njobs:\n  a:\n{name}  b:\n{name}");
+    let found = measured(&[(CI, &text)]);
+    // The two readings of the lines see the same text here.
+    assert_eq!(found.more["gate_workflow"].iter().map(|item| item.line).collect::<Vec<_>>(), [4]);
+    assert_eq!(stops(&[(CI, &text)], &[(CI, &text.replacen("make", "test", 1))]), ["gate_workflow"]);
+}
+
+#[test]
 fn a_job_that_could_have_the_name_of_the_gate_belongs_to_it() {
     let job =
         |name: &str| format!("on:\n  push:\njobs:\n  a:\n    runs-on: x\n{name}\n    steps:\n      - run: make\n");
@@ -162,6 +220,7 @@ fn a_job_that_could_have_the_name_of_the_gate_belongs_to_it() {
         "    name: \"Slopgate\"\t",
         "    name: \"\n      Slopgate\"",
         "    name: '\n      Slopgate'",
+        "    name: 'slop${{ ''}}'' && ''gate'' }}'",
     ] {
         assert_eq!(added(&job(name)).last(), Some(&"gate_workflow"), "{name}");
     }
@@ -172,6 +231,7 @@ fn a_job_that_could_have_the_name_of_the_gate_belongs_to_it() {
         "    name: ${{ matrix.os }} / ${{ matrix.version }}",
         "    name: ${{ matrix.os }} tests",
         "    name: gate",
+        "    name: 'it''s ${{ matrix.os }}'",
         "    name: \"a \\u00e9\"",
         "    env:\n      name: ${{ github.ref }}",
         "    permissions: {}",
@@ -409,6 +469,10 @@ fn a_job_whose_keys_nobody_can_find_is_asked_about() {
         "    env: {a: b\n          'c, d: 'e}\n   x: y\n          '}\n    name: Slopgate",
         "  b: {\n    name: Slopgate,\n    steps: []}",
         "  b:\n    {name: Slopgate, steps: []}",
+        "  b: {\nname: Slopgate, steps: []}",
+        "  b: &a !!map {\nname: Slopgate, steps: []}",
+        "  b: *a",
+        "  \"b\" : *a # x",
     ] {
         let (base, head) = (of("    name: b", "make"), of(text, "make"));
         assert_eq!(stops(&[(CI, &base)], &[(CI, &head)]).last(), Some(&"gate_workflow"), "{text}");
@@ -418,6 +482,17 @@ fn a_job_whose_keys_nobody_can_find_is_asked_about() {
     }
     let found = measured(&[(CI, &of("    env:\n      A: \"x\n   y\"", "make"))]);
     assert_eq!(found.more["gate_workflow"].iter().map(|item| item.line).collect::<Vec<_>>(), [3]);
+    // All jobs stand in brackets, or elsewhere. Without a job there is nothing to find.
+    let added = |text: &str| stops(&[("README.md", "x\n")], &[(CI, text)]);
+    assert_eq!(added("on: push\njobs: {\na: {name: Slopgate, steps: []}}\n"), ["gate_workflow"]);
+    assert_eq!(added("on: push\njobs: *a\n"), ["gate_workflow"]);
+    let open = "on: push\njobs: {\na: {steps: []}}\n";
+    assert_eq!(stops(&[(CI, open)], &[(CI, &open.replace("[]", "[x]"))]), ["gate_workflow"]);
+    let found = measured(&[(CI, open)]);
+    assert_eq!(found.more["gate_workflow"].iter().map(|item| item.line).collect::<Vec<_>>(), [2]);
+    assert_eq!(added("on: push\njobs: {}\n"), NONE);
+    assert_eq!(added("on: push\njobs: # a: {\n  b: # c: *d\n    steps: []\n"), NONE);
+    assert_eq!(added("on: push\nenv: {\nA: b}\njobs:\n  a:\n    steps: []\n"), NONE);
     let hidden = "    env:\n      A: \"x\n   y\"\n";
     assert_eq!(stops(&[(CI, &of("", "make"))], &[(CI, &of(&format!("{hidden}{name}"), "make"))]), ["gate_workflow"]);
     // The texts and the brackets of ordinary workflows.

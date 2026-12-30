@@ -6,7 +6,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use crate::{
     Item, Kind, Tracked,
     budget::Budget,
-    hash, is_comment,
+    folder, hash, is_comment,
     piece::{Pattern, pieces, push},
     quotes::{code, literals},
     size_of,
@@ -87,7 +87,7 @@ struct Test<'a> {
     name: String,
     /// The class or block that holds the test: its first line, from 0, and the line after it.
     holder: (usize, usize),
-    /// The lines from the head to the end, without comments.
+    /// The lines from the head to the end, without comments. The head is always there.
     body: Vec<&'a str>,
     /// The lines above the head up to an empty one, when the last of them ends a decorator.
     above: Vec<&'a String>,
@@ -108,13 +108,11 @@ fn end(lines: &[String], start: usize, indent: usize, python: bool) -> usize {
             line.matches('`').count()
         };
         quoted ^= marks % 2 == 1;
-        if was || line.trim().is_empty() || width(line) > indent {
+        let text = line.trim_start();
+        if was || text.is_empty() || width(line) > indent {
             continue;
         }
-        if python && !line.trim_start().starts_with([')', '#']) {
-            return number;
-        }
-        if line.trim_start().starts_with('}') {
+        if text.starts_with('}') || (python && !text.starts_with([')', '#'])) {
             return number;
         }
     }
@@ -401,7 +399,7 @@ fn reads_text(test: &Test, outer: &Names) -> bool {
 
 /// The files whose names a Go test sees are those of its folder. A test in another language sees its own file.
 fn package(file: &Tracked) -> &str {
-    file.name.rsplit_once('/').map_or("", |(folder, _)| folder)
+    if file.suffix == ".go" { folder(&file.name) } else { &file.name }
 }
 
 /// Why a line of a test proves nothing.
@@ -420,7 +418,7 @@ fn hollow_line(line: &str) -> Option<&'static str> {
 
 /// Why a test proves nothing. `twin` is whether another one has the same text.
 fn why(test: &Test, twin: bool, names: &Names) -> Option<&'static str> {
-    let inner = &test.body[1.min(test.body.len())..];
+    let inner = &test.body[1..];
     // An assertion whose failure is caught and dropped cannot fail.
     let dropped = inner.windows(3).any(|rows| {
         rows[0].trim_start().contains("assert") && CATCHES_ALL.is_match(rows[1]) && rows[2].trim() == "pass"
@@ -466,9 +464,9 @@ pub(crate) fn find(files: &[Tracked], budget: &Budget, found: &mut Vec<Item>) ->
         .flat_map(|file| file.name.split('/'))
         .map(|part| part.split('.').next().unwrap_or_default())
         .collect();
-    let mut folders: HashMap<&str, Vec<&Tracked>> = HashMap::new();
-    for file in files.iter().filter(|file| file.suffix == ".go") {
-        folders.entry(package(file)).or_default().push(file);
+    let mut members: HashMap<&str, Vec<&Tracked>> = HashMap::new();
+    for file in files {
+        members.entry(package(file)).or_default().push(file);
     }
     let mut packages: HashMap<&str, Names> = HashMap::new();
     for file in files.iter().filter(|file| file.kind != Kind::Committed) {
@@ -489,20 +487,15 @@ pub(crate) fn find(files: &[Tracked], budget: &Budget, found: &mut Vec<Item>) ->
         if tests.is_empty() {
             continue;
         }
-        let alone;
-        let package = if file.suffix == ".go" {
-            let folder = package(file);
-            packages.entry(folder).or_insert_with(|| Names::of_package(&folders[folder], &mut shares, &mut unread))
-        } else {
-            alone = Names::of_package(&[file], &mut shares, &mut unread);
-            &alone
-        };
-        let names = Names::of_file(package, file, &modules);
+        let package = package(file);
+        let outer =
+            packages.entry(package).or_insert_with(|| Names::of_package(&members[package], &mut shares, &mut unread));
+        let names = Names::of_file(outer, file, &modules);
         let mut bodies: HashSet<u64> = HashSet::new();
         let mut held: HashMap<(usize, usize), Names> = HashMap::new();
         for test in &tests {
             let names = held.entry(test.holder).or_insert_with(|| Names::in_holder(&names, test));
-            let body = pieces(test.body[1.min(test.body.len())..].iter().copied());
+            let body = pieces(test.body[1..].iter().copied());
             let body: Vec<_> = body.iter().map(|piece| MESSAGE.replace_all(piece, "")).collect();
             let head = test.body[0].replacen(&test.name, "", 1);
             let twin = !bodies.insert(hash((test.holder.0, &test.above, head, body)));

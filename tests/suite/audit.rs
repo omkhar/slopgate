@@ -157,6 +157,27 @@ fn edited(gate: &Gate, from: &str, to: &str) -> Gate {
 }
 
 #[test]
+fn a_release_that_is_two_weeks_old_is_the_oldest_that_the_audit_accepts() {
+    let audit = audit();
+    let head = audit.repo.git(&["rev-parse", "HEAD"]);
+    let tag = |name: &str, commit: &str, days: u64| {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("a time").as_secs();
+        let mut git = Command::new("git");
+        git.arg("-C").arg(&audit.repo.root).args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"]);
+        git.env("GIT_COMMITTER_DATE", format!("{} +0000", now - days * 86_400));
+        assert!(git.args(["tag", "-a", "-m", "x", name, commit]).status().expect("git runs").success());
+    };
+    let accepts = |gate: &Gate| code(&audit.run(gate, "one")) == 0;
+    let (form, action) = (workflow_only(&audit.oldest), with_action(&audit.first_with_action));
+    tag("v2.9.0", &audit.first_with_action, 30);
+    tag("v2.10.0", &head, 13);
+    tag("v3.0.0", &audit.unsupported, 30);
+    assert!(accepts(&action) && !accepts(&form), "a new release is not due, and one beside main never is");
+    tag("v2.11.0", &head, 15);
+    assert!(!accepts(&action) && accepts(&with_action(&head)) && accepts(&workflow_only(&head)));
+}
+
+#[test]
 fn the_audit_refuses_any_other_gate() {
     let audit = audit();
     let old = workflow_only(&audit.oldest);

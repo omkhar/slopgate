@@ -1,7 +1,13 @@
 //! Packages that a script or a workflow fetches without a fixed version. No manifest names them, so nobody sees an
 //! update, and the next run can fetch other code.
 
-use crate::{GITHUB, Kind, Tracked, hash, is_comment, more::LINE_ENDS, piece::LIMIT, quotes::code};
+use crate::{
+    GITHUB, Kind, Tracked, digest, hash, is_comment,
+    more::{LINE_ENDS, unescaped},
+    piece::LIMIT,
+    quotes::code,
+    words,
+};
 
 // A name with the tag of the newest version. In a program it is an argument in quotes, or a part of a command.
 pattern!(NEWEST, r#"(?:^|[\s"'`=])((?:@[\w.-]+/)?\w[\w./-]*@latest)(?:$|[\s"'`,;)\]])"#);
@@ -43,12 +49,17 @@ pattern!(
     MORE_TAKEN,
     r#"\b(?:ksh|python[\d.]*|perl|node|ruby|php)\s+(?:-\w+\s+)*(?:<\(\s*(?:curl|wget)\s[^)]*\)|-\w*[cer]\s+["']?(?:\$\(|`)\s*(?:curl|wget)\s[^)`]*[)`])"#
 );
+// The same in PowerShell.
+pattern!(INVOKED, r"(?i)\b(?:iwr|irm|invoke-(?:webrequest|restmethod))\s[^|;]*\|\s*(?:iex|invoke-expression)\b");
+pattern!(INVOKES, r"(?i)\b(?:iex|invoke-expression)\b[^|;]*?(?:\b(?:iwr|irm)|invoke-\w+t|downloadstring\()[^|;)]*");
 pattern!(
     INSTALL,
     r"\b(?:(pip3?|pipx|uv\s+pip|uv\s+tool)\s+(?:install|run)|(uvx)|(npm)\s+(?:install|i|add)\s+(?:[^\s|;&#>]+\s+)*?(?:-g|--global)|(npx|bunx|pnpm\s+dlx|yarn\s+dlx|npm\s+exec)|(cargo)\s+install|(gem)\s+install)\s+([^|;&#>]*)"
 );
 pattern!(RUNS, r"^(?:pipx|uv\s+tool)\s+run\s");
 pattern!(NAME, r"^@?[A-Za-z][\w./-]*(?:\[[\w,-]+\])?(?:[<>~!]=?[\w.,<>=*]*)?$");
+// A package from an address without a digit, so without a commit and a version.
+pattern!(ADDRESS, r"^(?:git\+(?:https?|ssh)://[^/]+/[^@$]*(?:@[^\d$]*)?|https?://[^$\d]*\.(?:whl|zip|tar\.gz))$");
 // Options that take the next word, and options that say where the version comes from.
 pattern!(
     WITH_VALUE,
@@ -59,6 +70,12 @@ pattern!(
     r"(?:^|\s)(?:-c|--constraint|--require-hashes|--no-install|--offline|--no-index|--version|-v\s+\d\S*|--path|--git|--from|--package=\S+@\d\S*|@)(?:[\s=]|$)"
 );
 pattern!(SAID, r"^\s*(?:-\s*)?(?:(?:name|description):|(?:run:\s*)?(?:echo|printf|die|log|warn|fail)\b)");
+
+// One of these is in each line that `on_line` finds something in.
+pattern!(FETCHES, r"@(?:latest|main|master|HEAD)|curl|wget|pip|uv|np[mx]|bunx|yarn|cargo|gem|(?i:irm|iwr|iex|invoke-)");
+
+// An expression that is only a text.
+pattern!(LITERAL, r"\$\{\{\s*'([^']*)'\s*\}\}");
 
 // A text that a variable gets. The shell runs no command in it.
 pattern!(
@@ -75,6 +92,9 @@ pattern!(
     MAY_RUN,
     r"(?:\b|_)(?:ba|z|da|k|s)?sh\b|\b(?:eval|source|exec|xargs|su|at|python\d*|node|perl|ruby)\b|#|<\(|>\(|\(\(|<<<"
 );
+
+/// No honest line has so many commands, and no honest workflow so many that only the text of a line shows.
+const MANY: usize = 50;
 
 /// Follows a shell script over its lines, to leave out the texts in it.
 #[derive(Default)]
@@ -173,6 +193,9 @@ fn piped(line: &str) -> impl Iterator<Item = String> {
 /// The unpinned packages that one line fetches, and whether a manifest names each. One that only a newer pattern finds has
 /// the end of a line in it.
 fn on_line(line: &str, shell: bool) -> Vec<String> {
+    if !FETCHES.is_match(line) {
+        return Vec::new();
+    }
     let line = &*EXPRESSION.replace_all(line, "$$0");
     if if shell { SAID.is_match(line) } else { !ARGUMENT.is_match(line) } {
         return Vec::new();
@@ -186,6 +209,7 @@ fn on_line(line: &str, shell: bool) -> Vec<String> {
     found.extend(MORE_TAKEN.find_iter(line).map(|hit| format!("{}\n", hit.as_str())));
     found.extend(PIPED.find_iter(line).map(|hit| hit.as_str().to_owned()));
     found.extend(piped(line));
+    found.extend(INVOKED.find_iter(line).chain(INVOKES.find_iter(line)).map(|hit| hit.as_str().to_owned()));
     for hit in INSTALL.captures_iter(line) {
         let words = &hit[7];
         let npx = hit.get(4).is_some();
@@ -207,7 +231,7 @@ fn on_line(line: &str, shell: bool) -> Vec<String> {
             let own = matches!(word, "pip" | "setuptools" | "wheel");
             let path = word.starts_with('.') || word.contains('/') && !word.starts_with('@');
             let file = hit.get(1).is_some() && (word.ends_with(".whl") || word.ends_with(".tar.gz"));
-            if NAME.is_match(word) && !file && !word.contains("==") && !own && !path {
+            if NAME.is_match(word) && !file && !word.contains("==") && !own && !path || ADDRESS.is_match(word) {
                 found.push(word.to_owned());
             }
             if runs {
@@ -218,6 +242,26 @@ fn on_line(line: &str, shell: bool) -> Vec<String> {
     found
 }
 
+/// The unpinned packages in the text that YAML and GitHub make of a line, without those that `known` has.
+fn in_text(line: &str, known: &[String]) -> Vec<String> {
+    if known.len() > MANY {
+        // To read it again would take as long. So each edit of the line is another item.
+        return vec![format!("many commands in a line {}\n", digest(line))];
+    }
+    // Only these two can make a word that the line does not have.
+    if !line.contains('\\') && !line.contains("${{") && !FETCHES.is_match(line) {
+        return Vec::new();
+    }
+    let text = LITERAL.replace_all(line, "$1");
+    let text = unescaped(&EXPRESSION.replace_all(&text, "$$0")).into_owned();
+    if !FETCHES.is_match(&text) {
+        return Vec::new();
+    }
+    let text = text.replace("\\t", " ").replace(", ", " ").replace('}', " ");
+    let found = text.split("\\n").flat_map(|line| on_line(line, true)).filter(|package| !known.contains(package));
+    found.map(|package| format!("{package} in a text\n")).collect()
+}
+
 /// Each line that fetches an unpinned package: the number, from 1, and the package. A command that is too long goes to `long`.
 pub(crate) fn find(file: &Tracked, long: &mut Vec<(usize, u64)>) -> Vec<(usize, String)> {
     // Elsewhere YAML is the settings of some program, and a text in it is no command.
@@ -226,11 +270,12 @@ pub(crate) fn find(file: &Tracked, long: &mut Vec<(usize, u64)>) -> Vec<(usize, 
         return Vec::new();
     }
     let shell = matches!(file.suffix.as_str(), ".sh" | ".bash" | ".yml" | ".yaml" | "" | ".json");
-    let mut found = Vec::new();
+    let (mut found, mut in_texts) = (Vec::new(), Vec::new());
     let (mut start, mut joined) = (0, String::new());
     let mut texts = Texts { unsure: !shell || file.suffix == ".json", ..Texts::default() };
     // A download that ends in a pipe, and its line.
     let mut open: Option<(usize, String)> = None;
+    let mut files = words::Files::new();
     let lines = file.lines.iter().enumerate();
     let lines = lines.flat_map(|(number, line)| line.split(LINE_ENDS).map(move |line| (number, line)));
     // The empty line ends a command that would go on after the last one.
@@ -268,7 +313,15 @@ pub(crate) fn find(file: &Tracked, long: &mut Vec<(usize, u64)>) -> Vec<(usize, 
         // A backslash in a comment joins nothing, so a joined line is read as a whole.
         let shown = if texts.unsure || start < number { None } else { SHOWN.captures(read) };
         let read = shown.and_then(|hit| hit.get(1)).map_or(read, |command| command.as_str());
-        found.extend(on_line(read, shell).into_iter().map(|package| (start + 1, package + end)));
+        let known = on_line(read, shell);
+        if yaml && in_texts.len() <= MANY && read.contains(['\\', '{']) {
+            in_texts.extend(in_text(read, &known).into_iter().map(|package| (start + 1, package + end)));
+        }
+        let idle = file.name.contains("ISSUE_") || files.is_empty() && !read.contains("curl") && !read.contains("wget");
+        if shell && !idle && (number == file.lines.len() || !read.is_empty()) {
+            found.extend(words::read(&mut files, start + 1, &EXPRESSION.replace_all(read, "$$0"), &known));
+        }
+        found.extend(known.into_iter().map(|package| (start + 1, package + end)));
         if shell && !read.trim().is_empty() {
             // No older item has this mark behind a pipe, so this one pays for none.
             found.extend(open.take().and_then(|(line, download)| Some((line, run(&download, "[next line] ", read)?))));
@@ -280,5 +333,11 @@ pub(crate) fn find(file: &Tracked, long: &mut Vec<(usize, u64)>) -> Vec<(usize, 
     for (number, line) in texts.held {
         found.extend(on_line(&line, shell).into_iter().map(|package| (number + 1, package)));
     }
+    if in_texts.len() > MANY {
+        // One item for the whole file, so that each edit of it is another one.
+        in_texts.truncate(1);
+        in_texts[0].1 = format!("many commands in texts {}\n", digest(&file.lines));
+    }
+    found.extend(in_texts);
     found
 }

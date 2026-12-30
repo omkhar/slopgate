@@ -34,6 +34,8 @@ fn brackets_without_an_end() {
 fn commands_without_an_end() {
     is_fast("a.sh", "npm i a; pip install b; ");
     is_fast("b.sh", "pip install b; ");
+    is_fast("c.sh", "curl -o a b.c;chmod +x a;sh a;$(\"");
+    is_fast("d.sh", "irm a iex ");
     is_fast("action.yml", "image: *a\n");
     is_fast(".github/workflows/a.yml", "on: x\njobs:\n  a:\n    container: *a\n    name: \"x\n   y\n");
 }
@@ -103,7 +105,7 @@ fn an_edit_of_a_line_that_is_too_long_counts_again() {
 fn the_additions_search_only_pieces() {
     let source = |name: &str| std::fs::read_to_string(format!("{}/src/{name}.rs", env!("CARGO_MANIFEST_DIR")));
     // `starts_inside` goes through a file once for each kind of quote and has no pattern.
-    for (name, joins) in [("more", 0), ("hollow", 0), ("unpinned", 0), ("copies", 0), ("idle", 1)] {
+    for (name, joins) in [("more", 0), ("hollow", 0), ("unpinned", 0), ("words", 0), ("copies", 0), ("idle", 1)] {
         let text = source(name).expect("the source is there");
         assert!(!text.contains("\nre!(") && !text.contains("Regex"), "{name}");
         assert_eq!(text.matches(".join(").count() + text.matches(".concat()").count(), joins, "{name}");

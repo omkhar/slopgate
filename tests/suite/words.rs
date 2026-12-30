@@ -1,0 +1,208 @@
+use crate::common::{failing, keys, measured};
+
+fn items(name: &str, text: &str) -> Vec<String> {
+    let found = keys(&measured(&[(name, text)]), "unpinned_packages");
+    found.iter().map(|item| item.trim_start_matches(&format!("{name}: ")).to_owned()).collect()
+}
+
+fn script(text: &str) -> Vec<String> {
+    items("a.sh", &format!("{text}\n"))
+}
+
+const RUNS: &str = "a download that runs: https://b.io/x";
+
+#[test]
+fn a_download_to_a_file_that_runs_counts() {
+    for text in [
+        "curl -o f https://b.io/x; sh f",
+        "curl -fsSLo ./f https://b.io/x && sudo bash -e f --yes",
+        "curl https://b.io/x --output f\nset -e\n. ./f",
+        "curl https://b.io/x --output=f\nbash -eo pipefail f",
+        "curl https://b.io/x > f\nsource f",
+        "curl https://b.io/x >f\nsource f",
+        "curl -fsSLO 'https://b.io/x' && chmod +x x && ./x",
+        "curl -LO https://b.io/x\nchmod 0755 x\nmv x /bin/x",
+        "curl -LO https://b.io/x\nsudo install -m 755 x /bin/x",
+        "wget https://b.io/x\nchmod a+x ./x",
+        "wget -qO /tmp/f https://b.io/x\n/tmp/f",
+        "wget -O \"$D/f\" https://b.io/x\nenv A=1 \"$D/f\"",
+        "if ! curl -o f https://b.io/x 2>&1; then exit 1; fi\npython3 -W ignore f",
+        "curl -o f https://b.io/x; php f",
+        "sudo --user a curl -o f https://b.io/x &>log; ruby -w f",
+        "curl -o f https://b.io/x\n\n\n\n\n\n\n\n\n\nsh f",
+        "curl -H 'a.b' --retry 5 -o f https://b.io/x; sh f",
+        "curl --proxy=http://c.io/y -o f https://b.io/x; sh f",
+    ] {
+        assert_eq!(script(text), [RUNS], "{text}");
+    }
+    assert_eq!(script("curl -o f.sh b.io/x; sh f.sh"), ["a download that runs: b.io/x"]);
+    let step = "      - run: curl -o f https://b.io/x\n      - run: |\n          sh f\n";
+    assert_eq!(items(".github/workflows/a.yml", step), [RUNS]);
+    assert_eq!(items("Dockerfile", "RUN curl -o f https://b.io/x \\\n  && sh f\n"), [RUNS]);
+    let found = measured(&[("a.sh", "set -e\ncurl -o f https://b.io/x\nchmod +x f\nsh g\n")]);
+    assert_eq!(found.all("unpinned_packages").iter().map(|item| item.line).collect::<Vec<_>>(), [2]);
+}
+
+#[test]
+fn a_download_to_a_file_that_does_not_run() {
+    for text in [
+        "curl -o f https://b.io/x; sh g",
+        "curl -o f https://b.io/x; f",
+        "curl -o f https://b.io/x; cat f",
+        "curl -o f https://b.io/x; chmod 644 f",
+        "curl -o f https://b.io/x; chmod +x g",
+        "curl -o f https://b.io/x; chmod_all +x f",
+        "curl -o f https://b.io/x; python3 -m json.tool f",
+        "curl -o f https://b.io/x; perl -ne print f",
+        "curl -o f https://b.io/x; bash -c f",
+        "curl https://b.io/x; sh x",
+        "curl -o f https://b.io/x\n\n\n\n\n\n\n\n\n\n\nsh f",
+        "curl -o f https://b.io/x; # sh f",
+        "curl -o f https://b.io/x; echo '; sh f'",
+        "wget -qO- https://b.io/x | tar xz; ./x",
+    ] {
+        assert_eq!(script(text), [""; 0], "{text}");
+    }
+    // A text for people.
+    let form = "body:\n  - value: |\n      curl -o f https://b.io/x\n      python3 f\n";
+    assert_eq!(items(".github/ISSUE_TEMPLATE/a.yml", form), [""; 0]);
+    assert_eq!(items(".github/workflows/a.yml", form), [RUNS]);
+    assert_eq!(items("a.py", "'''\ncurl -o f https://b.io/x\nsh f\n'''\n"), [""; 0]);
+}
+
+#[test]
+fn a_download_that_somebody_looks_at_or_with_a_version_asks_nothing() {
+    for check in [
+        "echo \"abc  f\" | sha256sum -c -",
+        "echo \"abc  f\" | shasum -a 256 --check",
+        "[ \"$(sha512sum f | cut -d' ' -f1)\" = \"$SUM\" ]",
+        "cosign verify-blob --key a.pub --signature f.sig f",
+        "gpg --verify f.asc f",
+        "gh attestation verify f --owner b",
+        "openssl dgst -sha256 -signature f.sig f",
+        "minisign -Vm f",
+        "verify_checksum f",
+        "./hack/compare-chksum.sh f",
+    ] {
+        assert_eq!(script(&format!("curl -o f https://b.io/x\n{check}\nsh f")), [""; 0], "{check}");
+        // The mode can come before the check.
+        assert_eq!(script(&format!("curl -o f https://b.io/x\nchmod +x f\n{check}\n./f")), [""; 0], "{check}");
+    }
+    assert_eq!(script("curl -o f https://b.io/x\nsh f\nsha256sum -c g"), [RUNS]);
+    assert_eq!(script("sha256sum -c g\ncurl -o f https://b.io/x\nsh f"), [RUNS]);
+    let commit = "a1".repeat(20);
+    for from in [
+        "https://b.io/v1.2/x",
+        "https://b.io/x-2025-01-20",
+        "https://b.io/20250120/x",
+        "https://b.io/$V/x",
+        "\"$URL\"",
+        "http://localhost:80/x",
+        &format!("https://b.io/{commit}/x"),
+    ] {
+        assert_eq!(script(&format!("curl --retry 5 -o f {from}\nsh f")), [""; 0], "{from}");
+    }
+    // A variable for the system does not make it fixed.
+    for from in [
+        "https://b.io/releases/latest/download/x-$(uname -m)",
+        "https://b.io/a/main/x-$ARCH",
+        "https://b.io/$(curl -s https://b.io/new)/x-$ARCH",
+    ] {
+        assert_eq!(script(&format!("curl -o f \"{from}\"\nsh f")), [format!("a download that runs: {from}")]);
+    }
+}
+
+#[test]
+fn more_ways_to_run_what_a_pipe_brings() {
+    for end in [
+        "| sudo --user a sh",
+        "| X=\"1 2\" sh",
+        "| X=\"$2\" bash -s -- --yes",
+        "| X=\"$2\" bash -es a",
+        "| tee >(sh)",
+        "| tee f >(sudo bash) | wc",
+        "> >(sh)",
+        "| python3 -X utf8 -",
+        "| python3 -W ignore",
+        "| node --input-type=module",
+        "| node --input-type=module - a",
+        "| gunzip | Y='1' sh > log",
+        "| X='1' python3 /dev/stdin a",
+        "| X='1' command -p sh",
+    ] {
+        assert_eq!(script(&format!("curl https://b.io/x {end}")), [RUNS], "{end}");
+    }
+    assert_eq!(script("wget -qO- https://b.io/x |& X='1' sh"), [RUNS]);
+    assert_eq!(script("curl -so- https://b.io/x | X='1' sh"), [RUNS]);
+    assert_eq!(script("curl \"$URL\" | X='1' sh"), ["a download that runs: $URL"]);
+    for end in [
+        "| X=\"1\" sh a.sh",
+        "| X=\"1\" jq .",
+        "| jq . | X='1' sh",
+        "| tee >(wc)",
+        "; X='1' sh",
+        "|| X='1' sh",
+        "| X='1' sh -c a",
+        "| X='1' command -v sh",
+        "| X='1' command -V sh",
+    ] {
+        assert_eq!(script(&format!("curl https://b.io/x {end}")), [""; 0], "{end}");
+    }
+    assert_eq!(script("curl https://b.io/x\\&a | sh"), ["run: curl https://b.io/x\\&a | sh"]);
+    // What a pattern finds is one item, and the other download in its line is one too.
+    assert_eq!(script("curl https://b.io/y | sh; curl https://b.io/x | X='1' sh"), [RUNS, "curl https://b.io/y | sh"]);
+}
+
+#[test]
+fn a_download_that_powershell_runs_counts() {
+    for line in [
+        "irm https://b.io/x | iex",
+        "Invoke-WebRequest -useb https://b.io/x | Invoke-Expression",
+        "iex (iwr https://b.io/x",
+        "Invoke-Expression \"& { $(Invoke-RestMethod https://b.io/x",
+        "iex ((New-Object System.Net.WebClient).DownloadString('https://b.io/x'",
+    ] {
+        assert_eq!(items(".github/workflows/a.yml", &format!("      - run: {line})\n")), [line]);
+    }
+    for line in
+        ["irm https://b.io/x | select a", "irm https://b.io/x; iex a", "iex $command", "iex a; irm https://b.io/x"]
+    {
+        assert_eq!(items(".github/workflows/a.yml", &format!("      - run: {line}\n")), [""; 0], "{line}");
+    }
+}
+
+#[test]
+fn a_package_from_an_address_without_a_version_counts() {
+    for address in [
+        "git+https://b.io/a/b",
+        "git+https://b.io/a/b.git@main",
+        "git+ssh://git@b.io/a/b",
+        "https://b.io/a/archive/main.zip",
+        "https://b.io/a.whl",
+    ] {
+        assert_eq!(script(&format!("pip install -U '{address}'")), [address]);
+    }
+    assert_eq!(script("pipx install git+https://b.io/a/b#egg=b"), ["git+https://b.io/a/b"]);
+    for address in [
+        "git+https://b.io/a/b@v1",
+        "git+https://b.io/a/b@$COMMIT",
+        "git+file:///a/b",
+        "https://b.io/a-1.2-py3-none-any.whl",
+        "https://b.io/$V/a.whl",
+        "--index-url https://b.io/a.zip b==1",
+    ] {
+        assert_eq!(script(&format!("pip install {address}")), [""; 0], "{address}");
+    }
+}
+
+#[test]
+fn a_new_form_pays_for_no_old_one() {
+    let url = "https://b.io/x";
+    let (old, new) = (format!("curl {url} | sh\n"), format!("curl {url} | X='1' sh\n"));
+    assert_eq!(failing(&measured(&[("a.sh", &new)]), &measured(&[("a.sh", &old)])), ["unpinned_packages"]);
+    let saved = format!("curl -o f {url}\nsh f\n");
+    assert_eq!(failing(&measured(&[("a.sh", &saved)]), &measured(&[("a.sh", &old)])), ["unpinned_packages"]);
+    // Another option of the download asks nothing.
+    let other = format!("curl -sS -o f {url}\nsh f\n");
+    assert_eq!(failing(&measured(&[("a.sh", &saved)]), &measured(&[("a.sh", &other)])), [""; 0]);
+}

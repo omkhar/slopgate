@@ -1,0 +1,110 @@
+//! Downloads that a shell runs in a form that no pattern of `unpinned` reads. This reads the words of each command. Its items
+//! start with words that no other item of that metric has, so none pays for another.
+
+use std::collections::HashMap;
+
+// What ends a command, or a word with its quotes. A quote or a bracket without an end takes the rest.
+pattern!(
+    WORD,
+    r#">\(|(?:&>|>&|[$<]\((?:[^()]|\([^()]*\))*(?:\)|$)|[^\s"'\\|&;()`]|\\.|"(?:[^"\\]|\\.)*(?:"|$)|'[^']*(?:'|$))+|[|&;()`]+"#
+);
+// What can stand before a program, and an option of it that takes the next word.
+pattern!(BEFORE, r"^(?:-.*|run:|RUN|if|then|else|do|!|\{|\w+=.*|sudo|env|timeout|nice|nohup|exec|command|\d.*)$");
+pattern!(TAKES_NEXT, r"^-(?:[ugpChTUrt]|-(?:user|group|host|prompt|chdir|unset))$");
+pattern!(READS, r"^(?:[\w./]*/)?(?:(?:ba|z|da|k)?sh|python[\d.]*|perl|node|ruby|php)$");
+// What a download can go through and still be a script.
+pattern!(FILTER, r"^(?:tee|cat|sed|tr|base64|gunzip|gzip|zcat|unxz|xz|bunzip2|bzip2|zstd)$");
+pattern!(SAVES, r"^(--output(?:-document)?(?:=|$)|-[a-zA-Z]*[oO]|>>?)(.*)$");
+pattern!(MODE, r"^(?:[augo]*\+[rw]*x|(?:-m|--mode=)?[0-7]*[1357][0-7]*)$");
+// An address that stays the same or is on this machine, and one that does not. With a variable, only the second can tell.
+pattern!(FIXED, r"\d\.\d|20\d\d-?\d\d-?\d\d|[0-9a-f]{40}|//localhost\b");
+pattern!(NEWEST, r"^[^$]*$|\blatest\b|/(?:main|master|HEAD|stable)/|\$\((?:curl|wget)\s");
+// Somebody looks at a download before it runs.
+pattern!(VERIFIES, r"(?i)(?:^|[\s(])[\w/.-]*(?:(?:sha\d*|md5|b2)sum|verif|ch?e?c?ksum|minisign|gpgv|dgst)");
+
+/// Each command from its program on, as words without their quotes, and whether it reads what the one before it writes.
+fn commands(line: &str) -> Vec<(bool, Vec<String>)> {
+    let (mut found, mut value, mut last) = (vec![(false, Vec::new())], false, "");
+    for word in WORD.find_iter(line).map(|word| word.as_str()).take_while(|word| !word.starts_with('#')) {
+        let (_, words) = found.last_mut().expect("one is there");
+        // After it, `-p` takes no word, and the others only say where the program is.
+        let after = std::mem::replace(&mut last, word) == "command";
+        let looks = after && matches!(word, "-v" | "-V");
+        if word.starts_with(['|', '&', ';', '(', ')', '`']) && !word.starts_with("&>") || word == ">(" {
+            found.push((matches!(word, "|" | "|&" | ">("), Vec::new()));
+        } else if words.is_empty() && !looks && (value || BEFORE.is_match(word)) {
+            value = !after && TAKES_NEXT.is_match(word);
+        } else {
+            words.push(word.replace(['"', '\''], ""));
+        }
+    }
+    found
+}
+
+/// The file that a program runs, which can be itself. A dash is what it reads.
+fn script<'a>(path: &'a str, rest: &'a [String]) -> Option<&'a str> {
+    let mut rest = rest.iter().map(String::as_str);
+    if !READS.is_match(path) {
+        return if matches!(path, "source" | ".") { rest.next() } else { Some(path).filter(|path| path.contains('/')) };
+    }
+    // The letters of the options before a text that runs, before what the input is, and before a value.
+    let (text, input, value) = if path.ends_with("sh") { ("c", "s", "oO") } else { ("cemnpr", "", "WX") };
+    while let Some(word) = rest.next() {
+        let has = |letters: &str| !word.starts_with("--") && word.contains(|c| letters.contains(c));
+        match word.starts_with('-') {
+            _ if matches!(word, "-" | "/dev/stdin") || word.contains(['<', '>']) => break,
+            false => return Some(word),
+            _ if has(text) => return None,
+            _ if has(input) => break,
+            _ => _ = has(value).then(|| rest.next()),
+        }
+    }
+    Some("-")
+}
+
+/// Where a download comes from, and the file that gets it. A dash is the output.
+fn download<'a>(name: &str, rest: &'a [String]) -> Option<(&'a str, &'a str)> {
+    let saves = rest.iter().enumerate().find_map(|(at, word)| Some((at, SAVES.captures(word)?)));
+    let remote = saves.as_ref().map_or(name == "wget", |(_, hit)| name == "curl" && hit[1].ends_with('O'));
+    let file = saves.filter(|_| !remote).and_then(|(at, hit)| {
+        if hit[2].is_empty() { rest.get(at + 1).map(String::as_str) } else { hit.get(2).map(|file| file.as_str()) }
+    });
+    let others = rest.iter().rev().map(String::as_str).filter(|word| !word.starts_with('-') && Some(*word) != file);
+    let from = others.max_by_key(|word| (word.contains("://"), word.contains('$'), word.contains('.')))?;
+    Some((from, if remote { from.rsplit('/').next()? } else { file.unwrap_or("-") }))
+}
+
+/// The files that the last ten lines downloaded, each with the line, the address and whether it got the mode of a program.
+pub(crate) type Files = HashMap<String, (usize, String, bool)>;
+
+/// The items of a line, each with the line where it starts. An empty line is the end. `known` are those of the patterns.
+pub(crate) fn read(files: &mut Files, number: usize, line: &str, known: &[String]) -> Vec<(usize, String)> {
+    let runs = |line: usize, from: &str| (line, format!("a download that runs: {from}"));
+    let old = files.extract_if(|_, (start, ..)| line.is_empty() || *start + 10 < number);
+    let mut found: Vec<_> = old.filter(|(_, file)| file.2).map(|(_, (line, from, _))| runs(line, &from)).collect();
+    if VERIFIES.is_match(line) {
+        files.clear();
+    }
+    let (commands, mut input) = (commands(line), None::<&str>);
+    for (piped, words) in &commands {
+        let [path, rest @ ..] = &words[..] else { continue };
+        let script = script(path, rest);
+        let new = input.filter(|from| *piped && script == Some("-") && !known.iter().any(|known| known.contains(from)));
+        found.extend(new.map(|from| runs(number, from)));
+        input = input.filter(|_| *piped && FILTER.is_match(path));
+        let file = script.and_then(|file| files.remove(file.trim_start_matches("./")));
+        found.extend(file.map(|(line, from, _)| runs(line, &from)));
+        let made = matches!(&path[..], "chmod" | "install") && rest.iter().any(|word| MODE.is_match(word));
+        for word in rest.iter().filter(|_| made) {
+            files.entry(word.trim_start_matches("./").to_owned()).and_modify(|file| file.2 = true);
+        }
+        match download(path, rest).filter(|_| matches!(&path[..], "curl" | "wget")) {
+            Some((from, "-")) => input = Some(from),
+            Some((from, file)) if !FIXED.is_match(from) && NEWEST.is_match(from) => {
+                files.insert(file.trim_start_matches("./").to_owned(), (number, from.to_owned(), false));
+            }
+            _ => {}
+        }
+    }
+    found
+}
