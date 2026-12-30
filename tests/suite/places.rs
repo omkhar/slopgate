@@ -340,3 +340,16 @@ fn only_an_item_that_version_2_5_0_has_too_goes_without_the_mark_of_a_newer_one(
         }
     }
 }
+
+#[test]
+fn a_workflow_with_the_name_of_other_settings_is_a_workflow() {
+    let flow = |step: &str| format!("jobs:\n  a:\n    steps:\n      - run: a\n{step}");
+    for name in [".yarnrc.yml", ".yarnrc", ".npmrc", ".cargo/config", ".cargo/config.toml", "a.yml"] {
+        let name = format!(".github/workflows/{name}");
+        for step in
+            ["      - uses:\n          b/x@v1\n", "      - \"us\\u0065s\": b/x@v1\n", "      - ${{ 'uses' }}: b/x@v1\n"]
+        {
+            assert!(changed(&name, &flow(""), &flow(step)), "{name} {step}");
+        }
+    }
+}

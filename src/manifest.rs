@@ -414,7 +414,7 @@ pub(crate) fn is_late(name: &str) -> bool {
 
 /// Whether this holds the settings of cargo. Version 2.5.0 does not read it.
 pub(crate) fn is_cargo_setting(name: &str) -> bool {
-    [".cargo/config", ".cargo/config.toml"].iter().any(|end| name.ends_with(end))
+    [".cargo/config", ".cargo/config.toml"].iter().any(|end| name.ends_with(end)) && !is_workflow(name, "")
 }
 
 /// Whether a `package.json` can be read. Another program may accept what does not parse here, so nothing is known of it.
@@ -568,7 +568,8 @@ pub(crate) fn more(name: &str, lines: &[String]) -> BTreeSet<String> {
             [required, replaced].into_iter().flat_map(|read| go_mod(lines, go_words, read)).collect()
         }
         "package.json" | "pyproject.toml" | "Cargo.toml" => sources(base, &lines.join("\n")).unwrap_or_default(),
-        ".npmrc" | ".yarnrc" | ".yarnrc.yml" => registries(lines),
+        // A workflow can have any name.
+        ".npmrc" | ".yarnrc" | ".yarnrc.yml" if !is_workflow(name, base) => registries(lines),
         "config" | "config.toml" if is_cargo_setting(name) => sources(base, &lines.join("\n")).unwrap_or_default(),
         _ if name == DOCKERFILE => images(lines),
         _ if REQUIREMENTS_FILE.is_match(name) => {
