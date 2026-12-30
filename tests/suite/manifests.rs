@@ -422,6 +422,13 @@ fn a_known_action_at_another_commit_with_the_old_version_counts() {
         (uses(&["OLD # v1"]), uses(&["OLD # v1", "NEW"])),
         (uses(&["OLD # v1.2.0", "v1"]), uses(&["main", "v1"])),
         (uses(&["OLD", "v1"]), uses(&["v2", "v2", "OLD"])),
+        // No other use pays for a commit that goes, and a use without one goes only to a version.
+        (uses(&["OLD", "v1"]), uses(&["v1", "v1"])),
+        (uses(&["OLD", "v1", "v2"]), uses(&["v1", "v1"])),
+        (uses(&["OLD", "v1"]), uses(&["main"])),
+        (uses(&["OLD", "v1"]), uses(&["v2"])),
+        (uses(&["OLD", "v1"]), uses(&["main", "OLD"])),
+        (uses(&["OLD", "v1"]), uses(&["v1.x", "OLD"])),
     ] {
         assert!(asks(name, &before, &after), "{before} {after}");
     }
@@ -434,6 +441,9 @@ fn a_known_action_at_another_commit_with_the_old_version_counts() {
         (uses(&["OLD # v1.2.0"]), uses(&["NEW # v2"])),
         (uses(&["OLD # v1.2.0 for go 1.20"]), uses(&["NEW # v1.3.0 for go 1.20"])),
         (uses(&["OLD", "v1"]), uses(&["OLD", "v2"])),
+        (uses(&["OLD", "v1"]), uses(&["OLD", "v2.0.1"])),
+        (uses(&["OLD", "v1"]), uses(&["OLD", "v1", "v1"])),
+        (uses(&["OLD", "main", "v1"]), uses(&["v1", "main"])),
         (uses(&["OLD", "v1", "v1"]), uses(&["OLD", "v2"])),
         (uses(&["OLD # v1.2.0"]), uses(&["OLD"])),
         (uses(&["v1"]), uses(&["NEW # v1"])),
@@ -443,6 +453,17 @@ fn a_known_action_at_another_commit_with_the_old_version_counts() {
     ] {
         assert!(!asks(name, &before, &after), "{before} {after}");
     }
+    // The commit goes from one file, and another file gets the use without one, or both.
+    let (both, tag) = (uses(&["OLD", "v1"]), uses(&["v1"]));
+    let other = ".github/workflows/b.yml";
+    let asks = |before: &[&str], after: &[&str]| {
+        let of = |texts: &[&str]| measured(&[(name, texts[0]), (other, texts[1])]);
+        failing(&of(before), &of(after)) == ["dependencies"]
+    };
+    assert!(asks(&[&both, ""], &["", &uses(&["v1", "v1"])]));
+    assert!(asks(&[&both, ""], &[&uses(&["v1", "v1"]), &uses(&["OLD"])]));
+    assert!(!asks(&[&both, ""], &["", &both]));
+    assert!(!asks(&[&both, &tag], &[&both, &uses(&["v1", "v1"])]));
     let base = measured(&[(name, &uses(&["OLD # v1.0"]))]);
     let head = measured(&[(name, &uses(&["NEW # v1.0"]))]);
     let found = gate::compare(&base, &head, &BTreeSet::new(), &["dependencies"]);

@@ -16,6 +16,9 @@ use crate::{
 /// A change to this metric fails in either direction: the gate may not be edited without a reason.
 const FROZEN: &str = "gate_workflow";
 const COPIES: &str = "duplicate_lines";
+/// Stands for all full commits. No name of a tag or a branch has a blank.
+const COMMIT: &str = "a commit";
+pattern!(VERSION, r"^v?\d+(?:\.\d+)*$");
 const MAX_ANNOTATIONS: usize = 10;
 /// How many items of one metric a report names, and how many characters of each. The verdict uses all.
 const MAX_ITEMS: usize = 1000;
@@ -81,11 +84,14 @@ fn moved<'a>(base: &Measured, head: &'a Measured) -> Vec<&'a Item> {
     let majors = named.iter().filter_map(|(action, version)| Some((*action, version.split_once('.')?.0)));
     let majors: HashSet<(&str, &str)> = majors.collect();
     let said: HashSet<&str> = named.iter().map(|(action, _)| *action).collect();
-    // How much more often each file uses an action without a commit.
-    let mut grown: HashMap<(&str, &str), isize> = HashMap::new();
+    // How much more often each file uses an action at a commit, without one, and at each tag or branch. The checkout has no name.
+    let mut grown: HashMap<(&str, &str, &str), isize> = HashMap::new();
     for (side, step) in [(base, -1), (head, 1)] {
-        for pin in side.pins.iter().filter(|pin| !pin.is_commit) {
-            *grown.entry((&*pin.action, &*pin.item.file)).or_default() += step;
+        for pin in &side.pins {
+            let file = &*pin.item.file;
+            let uses =
+                if pin.is_commit { [(COMMIT, file), (COMMIT, "")] } else { [("", file), (&*pin.reference, file)] };
+            uses.into_iter().for_each(|(at, file)| *grown.entry((&*pin.action, at, file)).or_default() += step);
         }
     }
     // Dependabot leaves a comment as it is that has only the major version.
@@ -104,11 +110,15 @@ fn moved<'a>(base: &Measured, head: &'a Measured) -> Vec<&'a Item> {
     let new: HashSet<(&str, &str)> = new.map(|pin| (&*pin.action, &*pin.reference)).collect();
     let is_moved = |pin: &&Pin| {
         let at = (&*pin.action, &*pin.reference);
-        !known.contains(&at)
-            && match pin.is_commit {
-                true => said.contains(at.0) && !new.contains(&at),
-                false => pinned.contains(at.0) && grown[&(at.0, &*pin.item.file)] > 0,
-            }
+        if pin.is_commit {
+            return !known.contains(&at) && said.contains(at.0) && !new.contains(&at);
+        }
+        let file = &*pin.item.file;
+        let more = |at, file| grown.get(&(&*pin.action, at, file)).copied().unwrap_or_default();
+        // A use without a commit can go to another version, but it pays for no commit that went.
+        let is_new = || !known.contains(&at) && (more("", file) > 0 || !VERSION.is_match(at.1));
+        let is_lost = || more(COMMIT, file) < 0 || more(COMMIT, "") < 0;
+        pinned.contains(at.0) && more(at.1, file) > 0 && (is_lost() || is_new())
     };
     head.pins.iter().filter(is_moved).map(|pin| &pin.item).collect()
 }
