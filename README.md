@@ -104,7 +104,7 @@ CI breaks each changed line of Rust with `cargo mutants --in-diff` and fails whe
 `slopgate replay CLONE [COUNT]` replays the gate over the history of a real repository.
 Run it before you change a metric or a threshold, and compare the result with the table below.
 
-Replay of the last 40 merges of 12 repositories with version 2.4.0, 401 merges, without the analysers:
+Replay of the last 40 merges of 12 repositories with version 2.5.0, 401 merges, without the analysers:
 
 | Merges | Count | Would fail |
 | --- | --- | --- |
@@ -116,8 +116,8 @@ The replay does not read trailers, so it counts a merge that carried one as a fa
 The number is how often the gate asks for a decision, not how often it is right.
 
 For that, two AI judges that did not see each other's answer labelled the stops in 666 past merges.
-Version 2.4.0 stops 169 of them, the same as versions 2.2.0 and 2.3.0: 129 with slop and 28 without, as both judges say; about the others they differ, or nobody judged them.
-What versions 2.3.0 and 2.4.0 count beyond version 2.2.0 is not in these merges, so only its tests show what it stops.
+Version 2.5.0 stops 169 of them, the same as versions 2.2.0 to 2.4.0: 129 with slop and 28 without, as both judges say; about the others they differ, or nobody judged them.
+What versions 2.3.0 to 2.5.0 count beyond version 2.2.0 is not in these merges, so only its tests show what it stops.
 Version 2.1.0 stops 145: 112 with slop and 23 without.
 
 ## Known limitations
