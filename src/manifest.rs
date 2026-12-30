@@ -250,30 +250,37 @@ fn table_sources<'a>(kind: &str, of: impl Iterator<Item = (&'a String, &'a Value
 fn sources(base: &str, text: &str) -> Option<BTreeSet<String>> {
     // Only a newer kind of item ends as a line does, and a name or an address can hold such an end.
     let newer = |source: String| printable(&source) + "\n";
+    // Version 2.4.0 finds these with the text of another kind.
+    let later = |source: String| printable(&source) + LATER;
     if base == "package.json" {
         let data: serde_json::Value = serde_json::from_str(text).ok()?;
         let overrides = [&data["overrides"], &data["resolutions"], &data["pnpm"]["overrides"]];
         let (mut found, mut others) = (BTreeSet::new(), BTreeSet::new());
         NPM_KEYS.iter().for_each(|key| npm_sources("", &data[key], &mut found));
         overrides.into_iter().for_each(|of| npm_sources("", of, &mut others));
-        return Some(found.iter().map(|source| printable(source)).chain(others.into_iter().map(newer)).collect());
+        return Some(found.iter().map(|source| printable(source)).chain(others.into_iter().map(later)).collect());
     }
     let data: Table = text.parse().ok()?;
     if base != "pyproject.toml" {
         let patches = members(data.get("patch")).flat_map(|of| entries(Some(of)));
-        let named = ["replace", "source", "registries"].into_iter().flat_map(|key| entries(data.get(key)));
+        let patches = table_sources("cargo", patches.chain(entries(data.get("replace")))).into_iter();
+        let settings = ["source", "registries"].into_iter().flat_map(|key| entries(data.get(key)));
         let usual = data.iter().filter(|(key, _)| *key == "registry");
-        let others = table_sources("cargo", patches.chain(named).chain(usual)).into_iter().map(newer);
-        let found = table_sources("cargo", crates(&data));
-        return Some(found.iter().map(|source| printable(source)).chain(others).collect());
+        let settings = table_sources("cargo setting", settings.chain(usual)).into_iter().map(newer);
+        let found = table_sources("cargo", crates(&data)).into_iter().map(|source| printable(&source));
+        let patches = patches.map(|source| if base == "Cargo.toml" { later(source) } else { newer(source) });
+        return Some(found.chain(patches).chain(settings).collect());
     }
     let tool = |name: &str, key: &str| data.get("tool").and_then(|tool| tool.get(name)?.get(key));
     let mut found = table_sources("pip", entries(tool("uv", "sources")));
-    found.extend(requires(&data).into_iter().flatten().filter_map(|spec| {
+    let specs = requires(&data);
+    // Version 2.5.0 reads nothing in such a file.
+    let end = if specs.is_none() { "\n" } else { "" };
+    found.extend(specs.into_iter().flatten().filter_map(|spec| {
         let (name, address) = spec.split_once('@')?;
         Some(format!("{} from {}", pip(name)?, origin(address.split_whitespace().next()?)))
     }));
-    let mut found: BTreeSet<String> = found.iter().map(|source| printable(source)).collect();
+    let mut found: BTreeSet<String> = found.iter().map(|source| printable(source) + end).collect();
     let groups = members(tool("poetry", "group")).map(|group| group.get("dependencies"));
     let groups = groups.chain([tool("poetry", "dependencies"), tool("poetry", "dev-dependencies")]);
     let poetry: Vec<_> = groups.flat_map(entries).filter(|(name, _)| *name != "python").collect();
@@ -381,9 +388,19 @@ pub(crate) fn is_manifest(name: &str) -> bool {
     named || REQUIREMENTS_FILE.is_match(name) || is_workflow(name, base)
 }
 
+/// Whether this is a list of requirements by its own name.
+pub(crate) fn is_list(name: &str) -> bool {
+    REQUIREMENTS_FILE.is_match(name)
+}
+
 /// Whether this is a manifest of a type that version 2.1.0 does not read.
 pub(crate) fn is_late(name: &str) -> bool {
     name.rsplit('/').next() == Some("go.work")
+}
+
+/// Whether this holds the settings of cargo. Version 2.5.0 does not read it.
+pub(crate) fn is_cargo_setting(name: &str) -> bool {
+    [".cargo/config", ".cargo/config.toml"].iter().any(|end| name.ends_with(end))
 }
 
 /// Whether a `package.json` can be read. Another program may accept what does not parse here, so nothing is known of it.
@@ -408,7 +425,10 @@ fn unnamed(lines: &[String]) -> BTreeSet<String> {
         };
         if USES_KEY.find_iter(line).any(|hit| unnamed(hit.start())) && !LOCAL_USE.is_match(line) {
             let next = lines[number + 1..].iter().map(|line| line.trim()).find(|line| !line.is_empty());
-            found.insert(format!("action:{} {}", line.trim(), next.unwrap_or_default()));
+            // Version 2.5.0 only counts both.
+            let is_known = USES_KEY.find_iter(line).count() > ACTION.find_iter(line).count();
+            let end = if is_known { "" } else { "\n" };
+            found.insert(format!("action:{} {}{end}", line.trim(), next.unwrap_or_default()));
         }
     }
     found
@@ -535,9 +555,7 @@ pub(crate) fn more(name: &str, lines: &[String]) -> BTreeSet<String> {
         }
         "package.json" | "pyproject.toml" | "Cargo.toml" => sources(base, &lines.join("\n")).unwrap_or_default(),
         ".npmrc" | ".yarnrc" | ".yarnrc.yml" => registries(lines),
-        "config" | "config.toml" if name.strip_suffix(base).is_some_and(|folder| folder.ends_with(".cargo/")) => {
-            sources(base, &lines.join("\n")).unwrap_or_default()
-        }
+        "config" | "config.toml" if is_cargo_setting(name) => sources(base, &lines.join("\n")).unwrap_or_default(),
         _ if name == DOCKERFILE => images(lines),
         _ if REQUIREMENTS_FILE.is_match(name) => {
             let option = |line: &String| Some(format!("pip:index {}", origin(&OPTION_ADDRESS.captures(line)?[1])));

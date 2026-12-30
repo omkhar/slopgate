@@ -14,8 +14,9 @@ fn changed(name: &str, before: &str, after: &str) -> bool {
     asks(&[(name, before)], &[(name, after)])
 }
 
+/// What counts, without the words that keep an item of a file that another one names apart.
 fn found(files: Files) -> String {
-    keys(&measured(files), "dependencies").join(" | ")
+    keys(&measured(files), "dependencies").join(" | ").replace(" in a file that another one names", "")
 }
 
 #[test]
@@ -94,7 +95,7 @@ fn another_registry_of_cargo_counts() {
     }
     assert_eq!(
         found(&[(".cargo/config.toml", &source("b"))]),
-        ".cargo/config.toml: cargo:crates-io from replace-with b"
+        ".cargo/config.toml: cargo setting:crates-io from replace-with b"
     );
 }
 
@@ -251,4 +252,51 @@ fn many_lists_in_a_deep_folder_cost_what_they_take() {
     };
     // The lines cost 8 million, and to look for the files that they name costs 122 million.
     assert_eq!([cut(135_000_000), cut(125_000_000)], [0, 1]);
+}
+
+#[test]
+fn a_place_that_only_this_version_reads_pays_for_no_older_one() {
+    let git = "git = \"https://b.io/foo\"";
+    let cargo = |more: &str| format!("[package]\nname = \"a\"\n[dependencies]\nfoo = \"1\"\n{more}\n");
+    let step = "- uses: !!str b/x@main # ,uses:a/b@v1";
+    let flow = |script: &str, end: &str| {
+        format!("jobs:\n  a:\n    steps:\n      - run: |\n          cat <<E\n          {script}\n          E\n{end}")
+    };
+    let uv = format!("[tool.uv.sources]\nfoo = {{ {git} }}\n");
+    for (name, base, head) in [
+        ("Cargo.toml", cargo(&format!("[source.foo]\n{git}")), cargo(&format!("[patch.crates-io]\nfoo = {{ {git} }}"))),
+        ("Cargo.toml", cargo(&format!("[registries.foo]\n{git}")), cargo(&format!("[replace]\nfoo = {{ {git} }}"))),
+        (
+            "Cargo.toml",
+            cargo(&format!("[patch.x]\nfoo = {{ {git} }}")),
+            cargo("").replace("\"1\"", &format!("{{ {git} }}")),
+        ),
+        (
+            ".github/workflows/w.yml",
+            flow(step, ""),
+            flow(",uses:a/b@v1", "      - uses:\n          !!str b/x@main # ,uses:a/b@v1 E\n"),
+        ),
+    ] {
+        assert!(changed(name, &base, &head), "{base}\n{head}");
+    }
+    // The count of the floor stays, because another dependency goes.
+    let base = measured(&[("requirements.txt", "a==1\n"), ("pyproject.toml", &format!("project = 1\n{uv}"))]);
+    let head = measured(&[("pyproject.toml", &format!("[project]\nname = \"a\"\ndependencies = [\"foo\"]\n{uv}"))]);
+    assert_eq!(failing(&base, &head), ["dependencies"]);
+    let (one, list) = ("a==1 --global-option \" -r notes.txt\"\n", "git+https://b.io/x\n");
+    let base = measured(&[("requirements.txt", one), ("notes.txt", list)]);
+    let head = measured(&[("requirements.txt", one), ("requirements-n.txt", list)]);
+    assert!(failing(&base, &head).contains(&"dependencies"));
+    let patch = cargo(&format!("[patch.crates-io]\nfoo = {{ {git} }}"));
+    let work = "replace b.io/a => ../a\n";
+    for (old, new, text) in [(".cargo/config.toml", "Cargo.toml", patch.as_str()), ("go.work", "go.mod", work)] {
+        assert!(failing(&measured(&[(old, text)]), &measured(&[(new, text)])).contains(&"dependencies"), "{old}");
+    }
+    let root = ("requirements.txt", "-r notes.txt\n");
+    let (named, own) = (measured(&[root, ("notes.txt", "${A}\n")]), measured(&[("requirements-n.txt", "${A}\n")]));
+    assert!(!keys(&named, "dependencies").is_empty());
+    assert_eq!(failing(&named, &own), ["dependencies"]);
+    // One that two lists name counts one time.
+    let twice = measured(&[("requirements.txt", "-r requirements-n.txt\n"), ("requirements-n.txt", list)]);
+    assert_eq!(keys(&twice, "dependencies"), ["requirements-n.txt: pip:git+https://b.io/x"]);
 }

@@ -437,11 +437,17 @@ struct Deps<'a> {
 /// `roles`.
 fn dependencies(file: &Tracked, roles: Option<&BTreeSet<&str>>, odd: Option<&[String]>) -> Vec<String> {
     let texts = || std::iter::once(&file.lines[..]).chain(odd);
-    let names = || roles.into_iter().flatten().copied().chain([file.name.as_str()]);
-    let found = names().flat_map(|name| texts().flat_map(|lines| manifest::more(name, lines)));
-    // The floor has those of the text as it is under its own name.
-    let known = names()
-        .flat_map(|name| texts().skip(usize::from(name == file.name)).map(|lines| manifest::dependencies(name, lines)));
+    // No item of such a file pays for one of an older version in a file with another name.
+    let is_new = manifest::is_late(&file.name) || manifest::is_cargo_setting(&file.name);
+    let found = texts().flat_map(|lines| manifest::more(&file.name, lines));
+    let found = found.map(move |dep| if is_new { dep.trim_end_matches('\n').to_owned() + "\n" } else { dep });
+    // The floor has those of the text as it is.
+    let known = odd.into_iter().map(|lines| manifest::dependencies(&file.name, lines));
+    let roles = roles.into_iter().flatten().filter(|_| !manifest::is_list(&file.name));
+    let read = |(role, lines)| manifest::more(role, lines).into_iter().chain(manifest::dependencies(role, lines));
+    let named = roles.flat_map(|role| texts().map(move |lines| (*role, lines))).flat_map(read);
+    // No older version reads a file for what another one says of it.
+    let named = named.map(|dep| printable(dep.trim_end_matches('\n')) + " in a file that another one names\n");
     // `gate` compares a workflow without known jobs as a whole. It reads no images, so none of them changes what it finds.
     let jobs = WORKFLOW.is_match(&file.name).then(|| jobs(&file.lines)).flatten().unwrap_or_default();
     let whole = if jobs.is_empty() { 0 } else { hash(&file.lines) };
@@ -458,7 +464,7 @@ fn dependencies(file: &Tracked, roles: Option<&BTreeSet<&str>>, odd: Option<&[St
     // starts with a quote.
     let images =
         images.chain(own).map(|image| if image.starts_with("action:\"") { image + "\n" } else { image + LATER });
-    found.chain(known.flatten().map(|dep| printable(&dep))).chain(images).collect()
+    found.chain(known.flatten().map(|dep| printable(&dep))).chain(named).chain(images).collect()
 }
 
 /// Whether copies in this file count. Samples that tests read look alike on purpose.
