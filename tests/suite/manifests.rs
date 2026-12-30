@@ -1,6 +1,8 @@
-use slopgate::manifest::dependencies;
+use std::collections::BTreeSet;
 
-use crate::common::{keys, measured};
+use slopgate::{gate, manifest::dependencies};
+
+use crate::common::{GATE_ACTION, failing, keys, measured};
 
 const GO_MOD: &str = "module x
 
@@ -225,7 +227,8 @@ fn a_module_that_go_reads_in_another_way_counts() {
     assert_eq!(go("require(\n\tfoo v1\n)\nrequire bar v1// x\nrequire(// x\n\tbaz v1\n)\n"), "go:bar go:baz go:foo");
     assert_eq!(go("exclude(\n\tfoo v1\n)\nrequire\t\"bar\" v1\n"), "go:\"bar\"");
     for target in ["\"./x ( // y\"", "`./x ( // y`", "\"./x\\\" ( // y\"", "./x(y", "./x/ // ("] {
-        assert_eq!(go(&format!("replace a => {target}\nrequire foo v1\n")), "go:foo", "{target}");
+        let text = format!("replace a => {target}\nrequire foo v1\n");
+        assert_eq!(go(&text).split(' ').next_back(), Some("go:foo"), "{target}");
     }
 }
 
@@ -264,7 +267,7 @@ fn a_requirement_that_names_an_address_counts() {
     assert_eq!(found("git+ssh://git@b.io/a/tool.git@feature/x\n"), "pip:git+ssh://git@b.io/a/tool.git");
     assert_eq!(found("https://b.io/tool-1.0.whl\n"), "pip:https://b.io/tool-1.0.whl");
     assert_eq!(found("tool[x] @ https://b.io/tool.whl\n"), "pip:https://b.io/tool.whl pip:tool");
-    for line in ["# https://b.io/a\n", "--index-url https://b.io/simple\n", "-r other.txt\n", "./tool.whl\n"] {
+    for line in ["# https://b.io/a\n", "--no-index\n", "-r other.txt\n", "./tool.whl\n"] {
         assert_eq!(found(line), "", "{line}");
     }
 }
@@ -275,4 +278,222 @@ fn only_a_go_mod_is_the_module_of_a_go_file() {
     let module = "module example.com/a\n\nrequire example.com/b v1.0.0 // indirect\n";
     let found = measured(&[("go.mod", module), ("in/a.go", go), ("z.json", "{}\n"), ("z.toml", "a = 1\n")]);
     assert_eq!(found.more["dependencies"].len(), 1);
+}
+
+/// Whether the change of `name` from the first text to the second needs a decision about a dependency.
+fn asks(name: &str, before: &str, after: &str) -> bool {
+    failing(&measured(&[(name, before)]), &measured(&[(name, after)])).contains(&"dependencies")
+}
+
+#[test]
+fn another_source_of_a_known_package_counts() {
+    let npm = |spec: &str| format!("{{\"dependencies\": {{\"a\": \"{spec}\"}}}}\n");
+    let over = |key: &str, spec: &str| format!("{{{key}: {{\"b\": {{\"a\": \"{spec}\"}}}}}}\n");
+    let crates = |table: &str| format!("[dependencies]\na = {table}\n");
+    let python = |spec: &str| format!("[project]\ndependencies = [\"{spec}\"]\n");
+    let uv = |table: &str| format!("{}[tool.uv.sources]\na = {table}\n", python("a>=1"));
+    let go = |target: &str| format!("require b.io/a v1.0.0\n{target}\n");
+    let pip = |option: &str| format!("{option}\na==1\n");
+    // No line is long, and the address that they make is.
+    let long = |end: &str| python(&format!("\"\"a @ https://b.io/{}{end}\"\"", "aaaaaaa\\\n".repeat(700)));
+    for (name, before, after) in [
+        ("package.json", npm("^1.0.0"), npm("github:b/a#v1.0.0")),
+        ("package.json", npm("^1.0.0"), npm("b/a")),
+        ("package.json", npm("^1.0.0"), npm("npm:b@1.0.0")),
+        ("package.json", npm("npm:@b/a@1.0.0"), npm("npm:@c/a@1.0.0")),
+        ("package.json", npm("npm:@b/a"), npm("npm:@c/a")),
+        ("package.json", npm("github:b/a#v1"), npm("github:c/a#v1")),
+        ("package.json", npm("https://b.io/@b/a-1.0.0.tgz"), npm("https://b.io/@c/a-1.0.0.tgz")),
+        ("package.json", npm("http://10.0.0.1/a.tgz"), npm("http://10.0.0.2/a.tgz")),
+        ("package.json", npm("git@10.0.0.1:b/a"), npm("git@10.0.0.2:b/a")),
+        ("package.json", npm("1"), npm("file:../a")),
+        ("package.json", npm("1"), npm("npm:ab@1")),
+        ("package.json", over("\"overrides\"", "1"), over("\"overrides\"", "b/a")),
+        ("package.json", over("\"resolutions\"", "1"), over("\"resolutions\"", "b/a")),
+        ("package.json", "{}\n".to_owned(), "{\"pnpm\": {\"overrides\": {\"a\": \"b/a\"}}}\n".to_owned()),
+        ("Cargo.toml", crates("\"1\""), crates("{ git = \"https://b.io/a\" }")),
+        ("Cargo.toml", crates("{ git = \"https://b.io/a\" }"), crates("{ git = \"https://c.io/a\" }")),
+        ("Cargo.toml", crates("\"1\""), crates("{ version = \"1\", path = \"../a\" }")),
+        ("Cargo.toml", crates("\"1\""), crates("{ version = \"1\", package = \"b\" }")),
+        ("Cargo.toml", crates("\"1\""), crates("\"1\"\n[patch.crates-io]\na = { git = \"https://b.io/a\" }")),
+        ("Cargo.toml", crates("\"1\""), crates("\"1\"\n[replace]\n\"a:1.0.0\" = { path = \"a\" }")),
+        ("go.mod", go(""), go("replace b.io/a => c.io/a v1.0.0")),
+        ("go.mod", go(""), go("replace (\n\tb.io/a v1.0.0 =>../a\n)")),
+        ("go.mod", go("replace b.io/a => c.io/a v1.0.0"), go("replace b.io/a => d.io/a v1.0.0")),
+        ("pyproject.toml", python("a>=1"), python("a @ git+https://b.io/a@v1")),
+        ("pyproject.toml", python("a>=1"), long("b")),
+        ("pyproject.toml", long("b"), long("c")),
+        ("pyproject.toml", uv("{ index = \"b\" }"), uv("{ git = \"https://b.io/a\" }")),
+        ("pyproject.toml", uv("{ index = \"b\" }"), uv("[{ index = \"b\" }, { git = \"https://b.io/a\" }]")),
+        ("requirements.txt", pip(""), pip("a @ https://b.io/a.whl")),
+        ("requirements.txt", pip(""), pip("--index-url https://b.io/simple")),
+        ("requirements.txt", pip(""), pip("--extra-index-url=https://b.io/simple")),
+        ("requirements.txt", pip("-i https://b.io/simple"), pip("-ihttps://c.io/simple")),
+    ] {
+        assert!(asks(name, &before, &after), "{before} {after}");
+    }
+    for (name, before, after) in [
+        ("package.json", npm("^1.0.0"), npm(">=2.0.0 <3")),
+        ("package.json", npm("github:b/a#v1.0.0"), npm("github:b/a#v2.0.0")),
+        ("package.json", npm("npm:@b/a@1.0.0"), npm("npm:@b/a@^2")),
+        ("package.json", npm("https://b.io/v1.0.0/a-1.0.0.tgz"), npm("https://b.io/v2.0.0/a-2.0.0.tgz")),
+        ("package.json", npm("github:b/a"), npm("^1.0.0")),
+        ("package.json", npm("^1.0.0"), npm("npm:a@^1.1.0")),
+        ("package.json", npm("^1.0.0"), npm("npm:a")),
+        ("package.json", npm("workspace:^1"), npm("workspace:*")),
+        ("package.json", over("\"overrides\"", "1"), over("\"overrides\"", "2")),
+        ("package.json", over("\"scripts\"", "1"), over("\"scripts\"", "b/a")),
+        ("Cargo.toml", crates("\"1\""), crates("{ version = \"2\", features = [\"b/c\"] }")),
+        (
+            "Cargo.toml",
+            crates("{ git = \"https://b.io/a\", tag = \"1\" }"),
+            crates("{ git = \"https://b.io/a\", rev = \"2\" }"),
+        ),
+        ("go.mod", go("replace b.io/a => c.io/a v1.0.0"), go("replace b.io/a => c.io/a v1.1.0")),
+        ("go.mod", go(""), go("exclude b.io/a v1.1.0\nretract v1.0.0 // => b")),
+        ("pyproject.toml", python("a>=1"), python("a[b]>=2 ; python_version > '3'")),
+        ("pyproject.toml", python("a @ git+https://b.io/a.git@v1"), python("a @ git+https://b.io/a.git@v2 ; b")),
+        ("requirements.txt", pip("-e git+https://b.io/a@v1"), pip("-e git+https://b.io/a@v2")),
+        ("requirements.txt", pip("-i https://b.io/simple"), pip("--index-url https://b.io/simple")),
+        ("requirements.txt", pip("-ihttps://b.io/simple"), pip("--extra-index-url=https://b.io/simple")),
+        ("requirements.txt", pip(""), pip("-r other.txt\n--no-index\na --hash=sha256:b")),
+    ] {
+        assert!(!asks(name, &before, &after), "{before} {after}");
+    }
+}
+
+#[test]
+fn a_known_action_at_another_commit_with_the_old_version_counts() {
+    let (old, new) = ("1".repeat(40), "a".repeat(40));
+    let name = ".github/workflows/a.yml";
+    let uses = |pins: &[&str]| -> String {
+        let steps: String = pins.iter().map(|pin| format!("      - uses: b/a@{pin}\n")).collect();
+        format!("on: push\njobs:\n  a:\n    steps:\n{steps}").replace("OLD", &old).replace("NEW", &new)
+    };
+    for (before, after) in [
+        (uses(&["OLD # v1.2.0"]), uses(&["NEW # v1.2.0"])),
+        (uses(&["OLD # v1.2.0"]), uses(&["NEW # 1.2.0 of May"])),
+        (uses(&["OLD # v1.2.0"]), uses(&["NEW"])),
+        (uses(&["OLD # tag=v1.2.0"]), uses(&["NEW # the newest"])),
+        (uses(&["OLD\" # v1.0"]).replace("b/a", "\"b/a"), uses(&["NEW\" # v1.0"]).replace("b/a", "\"b/a")),
+        (uses(&["OLD # v1.0", "OLD # v2.0"]), uses(&["OLD # v1.0", "NEW # v2.0"])),
+        (uses(&["OLD # v1.2.0"]), uses(&["NEW # v1.2.0"]).replace("b/a", "B/a")),
+        (uses(&["OLD # v1.2.0"]), uses(&["NEW # from 2026-01-01, v1.2.0."])),
+        (uses(&["OLD # v1.2.0"]), uses(&["NEW # 2 v1.2.0"])),
+        (uses(&["OLD # a-v1.2.0"]), uses(&["NEW # 1.2.0 for x86 and 3"])),
+        (uses(&["OLD # v1.2.0"]), uses(&["NEW # v1"])),
+        (uses(&["OLD # v1.2.0"]), uses(&["NEW # 2026-01-01"])),
+        (uses(&["OLD # v1.2.0"]), uses(&["NEW # x86"])),
+        (uses(&["OLD # v1.2.0"]), uses(&["v1 # v1.2.0"])),
+        (uses(&["OLD # v1.2.0"]), uses(&["abcdef1 # v1.3.0"])),
+        (uses(&["OLD"]), uses(&["OLD", "main"])),
+        (uses(&["OLD # v1"]), uses(&["OLD # v1", "NEW"])),
+    ] {
+        assert!(asks(name, &before, &after), "{before} {after}");
+    }
+    for (before, after) in [
+        (uses(&["OLD # v1.2.0"]), uses(&["NEW # v1.3.0"])),
+        (uses(&["OLD"]), uses(&["NEW"])),
+        // Dependabot leaves such a comment as it is.
+        (uses(&["OLD # v1"]), uses(&["NEW # v1"])),
+        (uses(&["OLD # v1.2.0", "OLD # v1"]), uses(&["NEW # v1.3.0", "NEW # v1"])),
+        (uses(&["OLD # v1.2.0"]), uses(&["NEW # v2"])),
+        (uses(&["OLD # v1.2.0 for go 1.20"]), uses(&["NEW # v1.3.0 for go 1.20"])),
+        (uses(&["OLD", "v1"]), uses(&["OLD", "v2"])),
+        (uses(&["OLD # v1.2.0"]), uses(&["OLD"])),
+        (uses(&["v1"]), uses(&["NEW # v1"])),
+        (uses(&["OLD # v1"]), uses(&["NEW # v2", "NEW"])),
+        (uses(&["OLD # v1", "NEW"]), uses(&["NEW # v1"])),
+        (uses(&["ABCDEOLD # v1"]).replace(&old, &old[5..]), uses(&["abcdeOLD # v1"]).replace(&old, &old[5..])),
+    ] {
+        assert!(!asks(name, &before, &after), "{before} {after}");
+    }
+    let base = measured(&[(name, &uses(&["OLD # v1.0"]))]);
+    let head = measured(&[(name, &uses(&["NEW # v1.0"]))]);
+    let found = gate::compare(&base, &head, &BTreeSet::new(), &["dependencies"]);
+    assert_eq!(found.new.iter().map(|(_, item)| item.line).collect::<Vec<_>>(), [5]);
+    assert!(found.report.contains("action:b/a is at another commit"), "{}", found.report);
+    // The pin of the gate stands in an action, and the shape of that file does not hold it.
+    let gate = |pin: &str| format!("runs:\n  steps:\n    - uses: omkhar/slopgate@{pin} # v2.2.0\n");
+    let measured = |pin: &str| measured(&[(GATE_ACTION, &gate(pin))]);
+    assert_eq!(failing(&measured(&old), &measured(&new)), ["dependencies"]);
+}
+
+#[test]
+fn an_image_that_a_job_runs_in_counts_like_an_action() {
+    let name = ".github/workflows/a.yml";
+    let job = |text: &str| format!("on: push\njobs:\n  a:\n    {text}\n    steps:\n      - run: make\n");
+    let found = |text: &str| {
+        keys(&measured(&[(name, &job(text))]), "dependencies")
+            .join(" ")
+            .replace("docker://", "")
+            .replace(" of a job", "")
+    };
+    for (text, images) in [
+        ("container: node:18", "action:node"),
+        ("container: \"node:18\" # x", "action:node"),
+        ("container:\n      image: b.io:5000/a/node:18@sha256:ab", "action:b.io:5000/a/node"),
+        ("\"container\": {\"image\": \"node:18\", options: x}", "action:node"),
+        ("container: # x\n      image: &a node", "action:node"),
+        ("container: node:${{ matrix.a }}", "action:node"),
+        ("container: ${{ matrix.a }}", "action:${{ matrix.a }}"),
+        ("services:\n      db:\n        image: postgres:16\n      b: {image: redis}", "action:postgres action:redis"),
+        ("services: {a: {image: redis:7}, b: {image: postgres}}", "action:postgres action:redis"),
+        ("env:\n      image: node\n      container: node", ""),
+        ("container:\n      options: --name image", ""),
+    ] {
+        assert_eq!(found(text), images, "{text}");
+    }
+    let step = "steps:\n      - uses: some/build@v1\n        with:\n          image: node\n";
+    assert_eq!(found(step), "action:some/build");
+    assert!(asks(name, &job("container: node:18"), &job("container: evil/node:18")));
+    assert!(!asks(name, &job("container: node:18"), &job("container: node:20@sha256:ab")));
+    // The image of a step does not pay for the one of a job, or the other way round.
+    let (used, both) = ("env:\n      a: b", "container: node:20");
+    let step = |text: &str| job(text).replace("run: make", "uses: docker://node:18");
+    assert!(asks(name, &step(used), &step(both)));
+    assert!(asks(name, &job(both), &step(both)));
+    // An image that is not in its line, or stands elsewhere: then each edit of the job counts.
+    for text in [
+        "container: *a",
+        "services: *a",
+        "services:\n      db: *a",
+        "services: {db: *a}",
+        "container: ${{ fromJSON('{}') }}",
+        "container:\n      image:\n        node",
+        "container:\n      image: >-\n        node",
+        "container:\n      image: \"no\\\n        de\"",
+    ] {
+        let edit = job(text).replace("make", "test");
+        assert!(asks(name, &job("env: {}"), &job(text)), "{text}");
+        assert!(asks(name, &job(text), &edit), "{text}");
+        assert_eq!(keys(&measured(&[(name, &job(text))]), "gate_workflow").len(), 0, "{text}");
+        // Only an alias can mean a text outside of the job.
+        let apart = |text: &str| format!("{}  b:\n    steps: []\n", job(text));
+        let other = apart(text).replace("steps: []", "steps: {}");
+        assert_eq!(asks(name, &apart(text), &other), text.contains('*'), "{text}");
+        // And it hides no job whose name is open: that one counts when a job that it needs changes.
+        let open = |run: &str| {
+            format!("{}  b:\n    needs: a\n    name: ${{{{ needs.a.outputs.x }}}}\n", job(text)).replace("make", run)
+        };
+        let (base, head) = (measured(&[(name, &open("one"))]), measured(&[(name, &open("two"))]));
+        assert!(failing(&base, &head).contains(&"gate_workflow"), "{text}");
+    }
+    let odd = "services:\n      db:\n        image: node\n        env:\n          X: '{'";
+    assert_eq!(found(odd), "action:node");
+    assert_eq!(keys(&measured(&[(name, &job("container: node"))]), "gate_workflow").len(), 0);
+}
+
+#[test]
+fn the_image_that_an_action_runs_in_counts() {
+    let of = |image: &str| format!("runs:\n  using: docker\n  image: {image}\n");
+    let (name, plain) = ("act/action.yml", of("Dockerfile"));
+    assert!(asks(name, &plain, &of("docker://good/x:1")));
+    assert!(asks(name, &of("docker://good/x:1"), &of("'docker://evil/x:1'")));
+    assert!(!asks(name, &of("docker://good/x:1"), &of("docker://good/x:2")));
+    assert!(!asks(name, &plain, &of("other/Dockerfile")));
+    // The image of a step, which was asked about before, is another item.
+    let step = "runs:\n  using: composite\n  steps:\n    - uses: docker://good/x:1\n";
+    assert!(asks(name, &of("docker://good/x:1"), step));
+    assert_eq!(keys(&measured(&[("act/a.yml", &of("docker://good/x:1"))]), "dependencies").len(), 0);
 }

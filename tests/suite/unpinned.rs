@@ -1,4 +1,4 @@
-use crate::common::{Files, keys, measured};
+use crate::common::{Files, failing, keys, measured};
 
 fn unpinned(files: Files) -> Vec<String> {
     keys(&measured(files), "unpinned_packages")
@@ -200,4 +200,76 @@ fn a_text_in_a_workflow_keeps_the_column_of_its_command() {
     let open = text.trim_end().trim_end_matches('E');
     let found = measured(&[(name, open)]);
     assert_eq!(found.more["unpinned_packages"].iter().map(|item| item.line).collect::<Vec<_>>(), [7]);
+}
+
+#[test]
+fn an_interpreter_that_reads_a_download_counts() {
+    let get = "curl -fsSL https://b.io/x";
+    for (line, end) in [
+        ("| python3", ""),
+        ("| python3 - --yes", " --yes"),
+        ("| sudo -E python3.12 -u -", ""),
+        ("| /usr/bin/env node >/dev/null", " >/dev/null"),
+        ("| /usr/bin/perl; make", "; make"),
+        ("| ruby && make", " && make"),
+        ("| ruby /dev/stdin", ""),
+        ("| /usr/bin/bash", ""),
+    ] {
+        let item = format!("{get} {}", line.strip_suffix(end).expect("the line ends so"));
+        assert_eq!(script(&format!("{get} {line}")), [item], "{line}");
+    }
+    for line in ["python3 -m json.tool", "python3 -c 'print(1)'", "perl -ne print", "node a.js", "ruby -e 1", "nodes"] {
+        assert_eq!(script(&format!("{get} | {line}")), [""; 0], "{line}");
+    }
+    assert_eq!(script("echo a | python3"), [""; 0]);
+}
+
+#[test]
+fn a_command_that_goes_on_after_a_pipe_or_after_the_file() {
+    let lines = |text: &str| -> Vec<usize> {
+        measured(&[("a.sh", text)]).all("unpinned_packages").iter().map(|item| item.line).collect()
+    };
+    assert_eq!(lines("set -e\ncurl a |\n  sh\n"), [2]);
+    assert_eq!(lines("curl a | # b\n\n# c\n  python3 -\n"), [1]);
+    assert_eq!(lines("curl a |\ncurl b |\n  sh\n"), [2]);
+    assert_eq!(unpinned(&[("a.sh", "curl a |\n  sh\n")]), ["a.sh: curl a | [next line] sh"]);
+    let step = "      - run: |\n          curl a |\n            bash\n";
+    assert_eq!(unpinned(&[(".github/workflows/a.yml", step)]).len(), 1);
+    // The next command, a text, and a program that is not a shell.
+    for text in ["curl a |\n  jq .\nsh\n", "curl a\n| sh\n", "echo \"curl a |\nsh\"\n", "curl a ||\n  sh\n"] {
+        assert_eq!(lines(text), [0; 0], "{text}");
+    }
+    // A text in another language has no commands that go on.
+    assert_eq!(unpinned(&[("a.py", "\"\"\"\ncurl a |\n  sh\n\"\"\"\n")]).len(), 0);
+    let long = "a".repeat(3000);
+    assert_eq!(lines(&format!("b\ncurl {long} |\n  sh {long}\n")), [2]);
+    // What stands in one line is found one time, so it pays for no second one in the next change.
+    let (here, open) = ("curl a | sh", "curl b |");
+    for text in [format!("{here} && {open}\n  tar xz\n"), format!("{open}\n  tar xz && {here}\n")] {
+        assert_eq!(unpinned(&[("a.sh", &text)]), [format!("a.sh: {here}")], "{text}");
+        let twice = format!("{here}\nmake\n{here}\n");
+        for after in [&[("a.sh", twice.as_str())][..], &[("a.sh", "curl a | sh\n"), ("b.sh", "curl a | sh\n")]] {
+            assert_eq!(failing(&measured(&[("a.sh", &text)]), &measured(after)), ["unpinned_packages"], "{text}");
+        }
+    }
+    // A command that is too long to read counts again after an edit.
+    let text = format!("b\nrun {long} \\\n{long}\\\n");
+    let (base, head) = (measured(&[("a.sh", &text)]), measured(&[("a.sh", &text.replacen("aaa", "aba", 1))]));
+    assert_eq!(base.all("unpinned_packages").iter().map(|item| item.line).collect::<Vec<_>>(), [2]);
+    assert_eq!(failing(&base, &head), ["unpinned_packages"]);
+    // The file ends in the command.
+    assert_eq!(lines("set -e\npip install b \\"), [2]);
+    assert_eq!(lines("pip install b \\\n"), [1]);
+    assert_eq!(unpinned(&[("a.sh", "")]).len(), 0);
+    // Neither pays for a plain command that was refused before.
+    let long = "a".repeat(2500);
+    let long = format!("echo {long} \\\n{long}");
+    for (old, new) in [
+        ("pip install b \\\n".to_owned(), "pip install b\n".to_owned()),
+        ("curl a |\n  sh\n".to_owned(), "curl a |   sh\n".to_owned()),
+        (format!("{long}\\\n"), format!("{long}\n")),
+    ] {
+        let failed = failing(&measured(&[("a.sh", &old)]), &measured(&[("a.sh", &new)]));
+        assert_eq!(failed.len(), 1, "{old}");
+    }
 }

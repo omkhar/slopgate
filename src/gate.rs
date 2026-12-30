@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 use crate::{
     GATED, Item, Measured, Result, Tools,
     copies::{self, Copy, Row},
-    git, measure, printable,
+    git,
+    manifest::Pin,
+    measure, printable,
 };
 
 /// A change to this metric fails in either direction: the gate may not be edited without a reason.
@@ -64,6 +66,48 @@ fn new_copies(head: &Measured, base: &Measured) -> HashSet<(usize, usize)> {
     copies::places(head.copies.iter().filter(made))
 }
 
+/// The known actions that are at another commit while the comment still names an old version or lost it, and those that were
+/// at a commit and now follow a tag or a branch.
+fn moved<'a>(base: &Measured, head: &'a Measured) -> Vec<&'a Item> {
+    // Without the pins of the base nobody can say what moved.
+    if base.is_cut {
+        return head.pins.iter().map(|pin| &pin.item).collect();
+    }
+    let known: HashSet<(&str, &str)> = base.pins.iter().map(|pin| (&*pin.action, &*pin.reference)).collect();
+    let commits = || base.pins.iter().filter(|pin| pin.is_commit);
+    let pinned: HashSet<&str> = commits().map(|pin| &*pin.action).collect();
+    let named = commits().flat_map(|pin| pin.versions.iter().map(|version| (&*pin.action, &**version)));
+    let named: HashSet<(&str, &str)> = named.collect();
+    let majors = named.iter().filter_map(|(action, version)| Some((*action, version.split_once('.')?.0)));
+    let majors: HashSet<(&str, &str)> = majors.collect();
+    let said: HashSet<&str> = named.iter().map(|(action, _)| *action).collect();
+    let loose = base.pins.iter().filter(|pin| !pin.is_commit);
+    let loose: HashSet<(&str, &str)> = loose.map(|pin| (&*pin.action, &*pin.item.file)).collect();
+    // Dependabot leaves a comment as it is that has only the major version.
+    let is_old = |pin: &&Pin| {
+        let mut full = pin.versions.iter().filter(|version| version.contains('.')).peekable();
+        match full.peek() {
+            Some(_) => full.all(|version| named.contains(&(&*pin.action, &**version))),
+            None => pin.versions.iter().any(|version| {
+                let at = (&*pin.action, &**version);
+                majors.contains(&at) && !named.contains(&at)
+            }),
+        }
+    };
+    // One place can name the version for all.
+    let new = head.pins.iter().filter(|pin| !pin.versions.is_empty() && !is_old(pin));
+    let new: HashSet<(&str, &str)> = new.map(|pin| (&*pin.action, &*pin.reference)).collect();
+    let is_moved = |pin: &&Pin| {
+        let at = (&*pin.action, &*pin.reference);
+        !known.contains(&at)
+            && match pin.is_commit {
+                true => said.contains(at.0) && !new.contains(&at),
+                false => pinned.contains(at.0) && !loose.contains(&(at.0, &*pin.item.file)),
+            }
+    };
+    head.pins.iter().filter(is_moved).map(|pin| &pin.item).collect()
+}
+
 /// What `head` has beside the floor and `base` has not, and for the gate what is gone. This decides alone: what the floor
 /// gains or loses changes nothing here.
 fn additions<'a>(base: &'a Measured, head: &'a Measured, metric: &str) -> (Vec<&'a Item>, Vec<&'a Item>) {
@@ -88,6 +132,9 @@ fn additions<'a>(base: &'a Measured, head: &'a Measured, metric: &str) -> (Vec<&
         }
         _ => true,
     });
+    if metric == "dependencies" {
+        new.extend(moved(base, head));
+    }
     if plain(head).len() > plain(base).len() {
         new.extend(minus(plain(head), plain(base)));
     }

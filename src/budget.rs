@@ -11,6 +11,7 @@ pub(crate) const KEPT: usize = 700_000_000;
 pub(crate) struct Budget {
     work: Cell<usize>,
     kept: Cell<usize>,
+    /// Whether something did not fit. Then nothing fits any more, so a caller can leave out the answer and end at the next one.
     spent: Cell<bool>,
 }
 
@@ -37,9 +38,5 @@ impl Budget {
     /// Give back what `keep` took.
     pub fn free(&self, bytes: usize) {
         self.kept.set(self.kept.get() + bytes);
-    }
-
-    pub fn is_spent(&self) -> bool {
-        self.spent.get()
     }
 }

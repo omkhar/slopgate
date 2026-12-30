@@ -66,14 +66,14 @@ impl<'a> Ends<'a> {
 
     /// The end of the JavaScript pattern whose first slash is at `at`, in the same line.
     fn pattern(&mut self, at: usize) -> Option<usize> {
-        let line = self.after("\n", at).map_or(self.text.len(), |end| end - 1);
+        let line = self.after("\n", at).unwrap_or(self.text.len());
         let bytes = &self.text.as_bytes()[..line];
         let mut place = at + 1;
         loop {
             place = match bytes.get(place)? {
                 b'/' => break,
                 b'\\' => place + 2,
-                b'[' => self.after("]", place + 1).filter(|end| *end <= line).unwrap_or(place + 1),
+                b'[' => self.after("]", place).filter(|end| *end <= line).unwrap_or(place + 1),
                 _ => place + 1,
             }
         }

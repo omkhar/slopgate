@@ -181,6 +181,10 @@ pub struct Measured {
     /// For a file with two texts, committed and checked out, the floor has the marks of both. Here are only the marks of
     /// one text of each file, when some file has two.
     plain: BTreeMap<&'static str, Vec<Item>>,
+    /// The actions, each with its commit or tag. One of them is an item only beside the pins of the base.
+    pins: Vec<manifest::Pin>,
+    /// Whether the budget ended the search, so that `pins` can lack some.
+    is_cut: bool,
     /// The copies in the tests behind the additions to `duplicate_lines`.
     copies: Vec<copies::Copy>,
     /// The names of the files that `copies` numbers.

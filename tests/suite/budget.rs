@@ -69,8 +69,14 @@ fn a_line_that_other_readers_end_and_a_long_one_cost() {
     assert_eq!(price(&[("a.py", ends)]), (13_668, 207));
     assert_eq!(price(&[("a.py", &format!("x = 1\ny = \"{}\"\n", "a".repeat(5000)))]), (5_245_328, 239));
     let open = "on: push\njobs:\n  test:\n    name: slop${{ inputs.x }}\n    steps:\n      - run: test\n";
-    assert_eq!(price(&[(".github/workflows/a.yml", open)]), (13_276, 342));
+    assert_eq!(price(&[(".github/workflows/a.yml", open)]), (13_276, 360));
     assert_eq!(price(&[("requirements.txt", "name @ https://example.com/name.zip\n")]), (9_926, 376));
+}
+
+#[test]
+fn a_pin_costs() {
+    let pin = format!("on: push\njobs:\n  a:\n    steps:\n      - uses: octo/tool@{} # v1\n", "a".repeat(40));
+    assert_eq!(price(&[(".github/workflows/a.yml", &pin)]), (15_132, 364));
 }
 
 #[test]
@@ -119,4 +125,14 @@ fn a_report_fills_its_page_to_the_last_byte() {
 fn a_report_without_new_items_has_no_list() {
     let none = Measured::default();
     assert!(!gate::compare(&none, &none, &BTreeSet::new(), &["todo_markers"]).report.contains("New items"));
+}
+
+#[test]
+fn a_base_that_ends_the_budget_shows_no_pin_that_stayed() {
+    let of = |byte: &str| format!("on: push\njobs:\n  a:\n    steps:\n      - uses: b/a@{} # v1.0\n", byte.repeat(40));
+    let repo = Repo::new(&[("a.py", "x = 1\n"), (".github/workflows/z.yml", &of("a"))]);
+    let base = measure_within(&repo.root, &Tools::default(), 1, usize::MAX).expect("git works");
+    let head = Repo::new(&[(".github/workflows/z.yml", &of("b"))]).measure();
+    let asked = gate::compare(&base, &head, &BTreeSet::new(), &["dependencies"]);
+    assert_eq!(asked.new.len(), 1);
 }

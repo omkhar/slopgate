@@ -9,6 +9,13 @@ pattern!(ARGUMENT, r#"(?:^|[^"'`])["'`](?:@[\w.-]+/)?\w[\w./-]*@latest["'`]|["'`
 pattern!(EXPRESSION, r"\$\{\{.*?\}\}");
 pattern!(BRANCH, r"(?:\bgo\s+(?:install|run|get)\s.*?|^\s*(?:-\s*)?uses:\s*)([\w][\w./-]*@(?:main|master|HEAD))\b");
 pattern!(PIPED, r"\b(?:curl|wget)\s[^|;&]*\|\s*(?:sudo\s+(?:-\w+\s+)*)?(?:/bin/|env\s+)?(?:ba|z|da)?sh\b");
+// The two halves of it, for a line end between them and for other programs. An interpreter runs what it reads when its
+// command ends there, or names a dash as the program.
+pattern!(DOWNLOAD, r"(?-u:\b)(?:curl|wget)\s[^|;&]*\|");
+pattern!(
+    RUNS_INPUT,
+    r#"^\s*((?:sudo\s+(?:-\w+\s+)*)?(?:(?:[\w./]*/)?env\s+)?(?:[\w./]*/)?(?:(?:ba|z|da)?sh(?-u:\b)|(?:python[\d.]*|perl|node|ruby)(?:\s+-[BEISbdisuvw]+)*(?:\s+(?:-|/dev/stdin)(?:\s|$)|\s*(?:$|[;&|)>#"'`]|\d>))))"#
+);
 // The same, where the shell takes the download as its script.
 pattern!(
     TAKEN,
@@ -96,6 +103,24 @@ impl Texts {
     }
 }
 
+/// A command that no pattern reads. Another text in it is another item.
+fn too_long(command: &str) -> String {
+    format!("a command too long to read {:016x}", hash(command))
+}
+
+/// The program at the start of a text that runs what it reads.
+fn reader(text: &str) -> Option<&str> {
+    let ends = |c: char| c.is_whitespace() || ";&|)>#\"'`".contains(c);
+    Some(RUNS_INPUT.captures(text)?.get(1)?.as_str().trim_end_matches(ends))
+}
+
+/// The downloads that a program gets which `PIPED` does not know. So the text of one never is the text of another item.
+fn piped(line: &str) -> impl Iterator<Item = String> {
+    let texts =
+        DOWNLOAD.find_iter(line).filter_map(|hit| Some(format!("{} {}", hit.as_str(), reader(&line[hit.end()..])?)));
+    texts.filter(|text| !PIPED.is_match(text))
+}
+
 /// The unpinned packages that one line fetches, and whether a manifest names each.
 fn on_line(line: &str, shell: bool) -> Vec<String> {
     let line = &*EXPRESSION.replace_all(line, "$$0");
@@ -109,6 +134,7 @@ fn on_line(line: &str, shell: bool) -> Vec<String> {
     found.extend(BRANCH.captures_iter(line).map(|hit| hit[1].to_owned()));
     found.extend(TAKEN.find_iter(line).map(|hit| hit.as_str().to_owned()));
     found.extend(PIPED.find_iter(line).map(|hit| hit.as_str().to_owned()));
+    found.extend(piped(line));
     for hit in INSTALL.captures_iter(line) {
         let words = &hit[7];
         if HELD.is_match(words) {
@@ -157,8 +183,14 @@ pub(crate) fn find(file: &Tracked, long: &mut Vec<(usize, u64)>) -> Vec<(usize, 
     let mut found = Vec::new();
     let (mut start, mut joined) = (0, String::new());
     let mut texts = Texts { unsure: !shell || file.suffix == ".json", ..Texts::default() };
+    // A download that ends in a pipe, and its line.
+    let mut open: Option<(usize, String)> = None;
     let lines = file.lines.iter().enumerate();
-    for (number, line) in lines.flat_map(|(number, line)| line.split(LINE_ENDS).map(move |line| (number, line))) {
+    let lines = lines.flat_map(|(number, line)| line.split(LINE_ENDS).map(move |line| (number, line)));
+    // The empty line ends a command that would go on after the last one.
+    for (number, line) in lines.chain([(file.lines.len(), "")]) {
+        // Such a command has its own text, so that it does not pay for a plain one.
+        let end = if number == file.lines.len() { " \\" } else { "" };
         if joined.is_empty() {
             start = number;
             if texts.holds(number, line) {
@@ -175,18 +207,30 @@ pub(crate) fn find(file: &Tracked, long: &mut Vec<(usize, u64)>) -> Vec<(usize, 
         }
         joined += line;
         if joined.len() >= LIMIT {
-            long.push((start, hash(&joined)));
+            if end.is_empty() {
+                long.push((start, hash(&joined)));
+            } else {
+                found.push((start + 1, too_long(&joined)));
+            }
             texts.unsure = true;
             joined.clear();
             continue;
         }
         // Another reader can end a line where the shell does not.
-        texts.unsure = texts.unsure || file.lines[number].contains(LINE_ENDS);
+        texts.unsure = texts.unsure || file.lines.get(number).is_some_and(|line| line.contains(LINE_ENDS));
         let read = if texts.unsure { &joined } else { texts.without(&joined, yaml) };
         // A backslash in a comment joins nothing, so a joined line is read as a whole.
         let shown = if texts.unsure || start < number { None } else { SHOWN.captures(read) };
         let read = shown.and_then(|hit| hit.get(1)).map_or(read, |command| command.as_str());
-        found.extend(on_line(read, shell).into_iter().map(|package| (start + 1, package)));
+        found.extend(on_line(read, shell).into_iter().map(|package| (start + 1, package + end)));
+        if shell && !read.trim().is_empty() {
+            // No older item has this mark behind a pipe, so this one pays for none.
+            if let (Some((line, download)), Some(reader)) = (open.take(), reader(read)) {
+                found.push((line, format!("{download} [next line] {reader}")));
+            }
+            let last = DOWNLOAD.find_iter(read).last().filter(|hit| read[hit.end()..].trim().is_empty());
+            open = last.filter(|_| !SAID.is_match(read)).map(|hit| (start + 1, hit.as_str().to_owned()));
+        }
         joined.clear();
     }
     for (number, line) in texts.held {

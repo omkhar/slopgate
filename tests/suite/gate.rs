@@ -244,7 +244,7 @@ fn a_cosmetic_suppression_does_not_pay_for_a_security_one() {
 #[test]
 fn a_file_of_the_gate_that_github_does_not_read_as_a_workflow_is_compared_as_it_is() {
     let folder = ".github/actions/slopgate";
-    let pin = |byte: &str, end: &str| format!("uses: a/b@{} # 1{end}", byte.repeat(40)).into_bytes();
+    let pin = |byte: &str, end: &str| format!("uses: a/b@{} # 1{byte}{end}", byte.repeat(40)).into_bytes();
     for (name, before, after) in [
         ("tests/run.pl", b"print 1\n".to_vec(), b"print 1\r\n".to_vec()),
         ("tests/tool.bin", b"\xff\xfe\n".to_vec(), b"\x80\x81\n".to_vec()),
@@ -262,7 +262,7 @@ fn a_file_of_the_gate_that_github_does_not_read_as_a_workflow_is_compared_as_it_
     }
     let base = Repo::new(&[(GATE_ACTION, ACTION)]);
     let before = base.measure();
-    base.commit(&[(GATE_ACTION, &ACTION.replace("aaaa", "bbbb").replace('\n', "\r\n"))], "bump");
+    base.commit(&[(GATE_ACTION, &ACTION.replace("aaaa", "bbbb").replace("v1", "v2").replace('\n', "\r\n"))], "bump");
     assert_eq!(failing(&before, &base.measure()), [""; 0]);
 }
 

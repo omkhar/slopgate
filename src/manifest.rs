@@ -1,10 +1,13 @@
 //! The direct dependencies that a manifest declares.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    rc::Rc,
+};
 
 use toml::{Table, Value};
 
-use crate::{Kind, Tracked, budget::Budget, printable};
+use crate::{Item, Kind, Tracked, budget::Budget, hash, piece::LIMIT, printable};
 
 // The key can be quoted and can sit in a flow mapping. A container image is an action too.
 re!(
@@ -23,6 +26,8 @@ pattern!(
         r#"(?:["']?uses["']?\s*:(?:\s|$)|\?(?:\s|$)|\*[\w.-]+\s*:(?:\s|$)|"[^"]*\\(?:[^"]*"\s*:|$))"#
     )
 );
+// What follows the name of an action.
+pattern!(REFERENCE, r#"^[^\s"',}]+"#);
 // An action in the checkout.
 pattern!(LOCAL_USE, r#"^\s*(?:-\s+)*["']?uses["']?\s*:\s+["']?(?:\.\.?|\$)/[^{},]*$"#);
 // A string, a bracket, a word or a comment. Go needs no blank between them.
@@ -35,10 +40,15 @@ pattern!(
     r"^\s*(?:(?:-e|--editable)[\s=]+)?(?:[\w.-]+\s*(?:\[[^\]]*\]\s*)?@\s*)?([A-Za-z][\w+.-]*://[^\s;#]+)"
 );
 pattern!(REVISION, r"\.git@[^@]*$|@[^@/]*$");
+// An option with an address: another index, or another list of requirements.
+pattern!(OPTION_ADDRESS, r"^\s*-(?:-[\w-]+|\w)[\s=]*([A-Za-z][\w+.-]*://\S+)");
+pattern!(VERSION, r"\d+(?:\.\d+)+[\w.+-]*");
 re!(SEPARATORS, r"[-_.]+");
 
 const NPM_KEYS: [&str; 4] = ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"];
 const CARGO_KEYS: [&str; 3] = ["dependencies", "dev-dependencies", "build-dependencies"];
+/// What says in the table of a package that it is not the one of this name in the usual registry.
+const SOURCE_KEYS: [&str; 7] = ["git", "path", "url", "registry", "registry-index", "index", "package"];
 
 /// The normalised (PEP 503) name that a requirement line names; a URL or a VCS line names none.
 fn pip(spec: &str) -> Option<String> {
@@ -53,7 +63,19 @@ fn go_requires(lines: &[String]) -> BTreeSet<String> {
     fn blanks(line: &str) -> Vec<&str> {
         line.split("//").next().unwrap_or_default().split_whitespace().collect()
     }
-    go_mod(lines, blanks, |line| !INDIRECT.is_match(line))
+    go_mod(lines, blanks, required)
+}
+
+fn required(verb: &str, args: &[&str], line: &str) -> Option<String> {
+    let module = args.first().filter(|_| verb == "require" && !INDIRECT.is_match(line))?;
+    Some(format!("go:{module}"))
+}
+
+/// The module that stands in for another one.
+fn replaced(verb: &str, args: &[&str], _: &str) -> Option<String> {
+    let arrow = args.iter().position(|word| word.starts_with("=>")).filter(|_| verb == "replace")?;
+    let target = Some(&args[arrow][2..]).filter(|target| !target.is_empty()).or(args.get(arrow + 1).copied())?;
+    Some(format!("go:{} from {target}", args[0]))
 }
 
 fn go_words(line: &str) -> Vec<&str> {
@@ -61,20 +83,22 @@ fn go_words(line: &str) -> Vec<&str> {
     words.take_while(|word| !word.starts_with("//")).collect()
 }
 
-/// The modules of the requirements that `counts`.
-fn go_mod(lines: &[String], split: fn(&str) -> Vec<&str>, counts: fn(&str) -> bool) -> BTreeSet<String> {
+/// What `read` finds in the verb, its words and the line of each entry.
+fn go_mod(
+    lines: &[String],
+    split: fn(&str) -> Vec<&str>,
+    read: fn(&str, &[&str], &str) -> Option<String>,
+) -> BTreeSet<String> {
     let mut found = BTreeSet::new();
     let mut block: Option<&str> = None;
     for line in lines {
         let words = split(line);
-        let direct = counts(line);
         let (Some(&first), Some(&last)) = (words.first(), words.last()) else { continue };
         match block {
             None if last == "(" => block = Some(first),
-            None if first == "require" && direct => found.extend(words.get(1).map(|module| format!("go:{module}"))),
+            None => found.extend(read(first, &words[1..], line)),
             Some(_) if first == ")" => block = None,
-            Some("require") if direct => _ = found.insert(format!("go:{first}")),
-            _ => {}
+            Some(verb) => found.extend(read(verb, &words, line)),
         }
     }
     found
@@ -95,12 +119,16 @@ fn strings(group: Option<&Value>) -> impl Iterator<Item = &str> {
     group.and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str)
 }
 
-fn members(group: Option<&Value>) -> impl Iterator<Item = &Value> {
-    group.and_then(Value::as_table).into_iter().flat_map(Table::values)
+fn entries(group: Option<&Value>) -> impl Iterator<Item = (&String, &Value)> {
+    group.and_then(Value::as_table).into_iter().flatten()
 }
 
-fn pyproject(text: &str) -> Option<BTreeSet<String>> {
-    let data: Table = text.parse().ok()?;
+fn members(group: Option<&Value>) -> impl Iterator<Item = &Value> {
+    entries(group).map(|(_, value)| value)
+}
+
+/// The requirements of a `pyproject.toml`.
+fn requires(data: &Table) -> Option<impl Iterator<Item = &str>> {
     let project = match data.get("project") {
         Some(project) => Some(project.as_table()?),
         None => None,
@@ -111,16 +139,90 @@ fn pyproject(text: &str) -> Option<BTreeSet<String>> {
         .chain(members(field("optional-dependencies")).flat_map(|group| strings(Some(group))))
         .chain(members(data.get("dependency-groups")).flat_map(|group| strings(Some(group))))
         .chain(strings(build));
-    Some(specs.filter_map(pip).collect())
+    Some(specs)
 }
 
-fn cargo(text: &str) -> Option<BTreeSet<String>> {
-    let data: Table = text.parse().ok()?;
-    let mut scopes = vec![&data];
+/// The dependencies of a `Cargo.toml`.
+fn crates(data: &Table) -> impl Iterator<Item = (&String, &Value)> {
+    let mut scopes = vec![data];
     scopes.extend(data.get("workspace").and_then(Value::as_table));
     scopes.extend(members(data.get("target")).filter_map(Value::as_table));
-    let groups = scopes.iter().flat_map(|scope| CARGO_KEYS.iter().filter_map(|key| scope.get(*key)?.as_table()));
-    Some(groups.flat_map(Table::keys).map(|dep| format!("cargo:{dep}")).collect())
+    let groups = scopes.into_iter().flat_map(|scope| CARGO_KEYS.iter().filter_map(|key| scope.get(*key)?.as_table()));
+    groups.flatten()
+}
+
+/// Where a package comes from, without what another version of it changes.
+fn origin(address: &str) -> String {
+    if address.len() >= LIMIT {
+        return format!("{:016x}", hash(address));
+    }
+    let address = address.split('#').next().unwrap_or_default();
+    // A number in the name of the host is no version.
+    let host = match address.contains("://") {
+        true => address.match_indices('/').nth(2).map_or(address.len(), |(at, _)| at),
+        false => address.rfind(':').map_or(0, |at| at + 1),
+    };
+    let (host, path) = address.split_at(host);
+    // `/@scope` is no revision.
+    let revision = path.rmatch_indices('@').find(|(at, _)| *at > 0 && !path[..*at].ends_with('/'));
+    format!("{host}{}", VERSION.replace_all(&path[..revision.map_or(path.len(), |(at, _)| at)], "*"))
+}
+
+/// The packages of npm that do not come from the registry under their own name, also deep in a list of overrides.
+fn npm_sources(name: &str, value: &serde_json::Value, found: &mut BTreeSet<String>) {
+    match value {
+        // A package of the same repository, and `npm:` with its own name, which is the usual package.
+        serde_json::Value::String(spec) if spec.starts_with("workspace:") => {}
+        serde_json::Value::String(spec)
+            if spec.contains([':', '/'])
+                && spec
+                    .strip_prefix("npm:")
+                    .and_then(|spec| spec.strip_prefix(name))
+                    .is_none_or(|rest| !rest.is_empty() && !rest.starts_with('@')) =>
+        {
+            found.insert(format!("npm:{name} from {}", origin(spec)));
+        }
+        serde_json::Value::Object(of) => of.iter().for_each(|(name, value)| npm_sources(name, value, found)),
+        _ => {}
+    }
+}
+
+/// The same for a table of a TOML file.
+fn table_sources<'a>(kind: &str, of: impl Iterator<Item = (&'a String, &'a Value)>) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    for (name, value) in of {
+        // One package can have a list of them, each for another system.
+        for value in value.as_array().map_or(std::slice::from_ref(value), Vec::as_slice) {
+            for key in SOURCE_KEYS {
+                let source = value.get(key).and_then(Value::as_str);
+                found.extend(source.map(|source| format!("{kind}:{name} from {key} {}", origin(source))));
+            }
+        }
+    }
+    found
+}
+
+/// The dependencies of a manifest that do not come from the usual registry, each with its source.
+fn sources(base: &str, text: &str) -> Option<BTreeSet<String>> {
+    if base == "package.json" {
+        let data: serde_json::Value = serde_json::from_str(text).ok()?;
+        let overrides = [&data["overrides"], &data["resolutions"], &data["pnpm"]["overrides"]];
+        let mut found = BTreeSet::new();
+        NPM_KEYS.iter().map(|key| &data[key]).chain(overrides).for_each(|of| npm_sources("", of, &mut found));
+        return Some(found);
+    }
+    let data: Table = text.parse().ok()?;
+    if base == "Cargo.toml" {
+        let patches = members(data.get("patch")).flat_map(|of| entries(Some(of)));
+        return Some(table_sources("cargo", crates(&data).chain(patches).chain(entries(data.get("replace")))));
+    }
+    let uv = data.get("tool").and_then(|tool| tool.get("uv")?.get("sources"));
+    let mut found = table_sources("pip", entries(uv));
+    found.extend(requires(&data)?.filter_map(|spec| {
+        let (name, address) = spec.split_once('@')?;
+        Some(format!("{} from {}", pip(name)?, origin(address.split_whitespace().next()?)))
+    }));
+    Some(found)
 }
 
 fn is_workflow(name: &str, base: &str) -> bool {
@@ -131,11 +233,12 @@ fn is_workflow(name: &str, base: &str) -> bool {
 pub fn dependencies(name: &str, lines: &[String]) -> BTreeSet<String> {
     let base = name.rsplit('/').next().unwrap_or(name);
     let text = || lines.join("\n");
+    let table = || text().parse::<Table>().unwrap_or_default();
     match base {
         "go.mod" => go_requires(lines),
         "package.json" => npm(&text()).unwrap_or_default(),
-        "pyproject.toml" => pyproject(&text()).unwrap_or_default(),
-        "Cargo.toml" => cargo(&text()).unwrap_or_default(),
+        "pyproject.toml" => requires(&table()).into_iter().flatten().filter_map(pip).collect(),
+        "Cargo.toml" => crates(&table()).map(|(dep, _)| format!("cargo:{dep}")).collect(),
         _ if REQUIREMENTS_FILE.is_match(name) => lines.iter().filter_map(|line| pip(line)).collect(),
         _ if is_workflow(name, base) => {
             let found = lines.iter().flat_map(|line| ACTION.captures_iter(line));
@@ -170,6 +273,62 @@ fn unnamed(lines: &[String]) -> BTreeSet<String> {
     found
 }
 
+/// The use of an action at a commit, a tag or a branch.
+#[derive(Debug)]
+pub(crate) struct Pin {
+    /// In lower case, as GitHub finds it.
+    pub action: String,
+    pub reference: String,
+    pub is_commit: bool,
+    /// The numbers in the comment beside it that can be its version, without the `v`: some with a dot, some without.
+    pub versions: Rc<[String]>,
+    /// What a report shows when this is a decision.
+    pub item: Item,
+}
+
+/// The versions that a comment names. A date is none, and a word like `release-v1.2.0` ends in one.
+fn versions(comment: &str) -> Rc<[String]> {
+    let words = comment.split(|c: char| !c.is_alphanumeric() && !".-+_".contains(c)).map(|word| word.trim_matches('.'));
+    let read = |word: &str| {
+        let number = word.trim_start_matches(|c: char| !c.is_ascii_digit());
+        let major = number.split('.').next().filter(|major| !major.is_empty())?;
+        let is_version = major.bytes().all(|byte| byte.is_ascii_digit())
+            && (major.len() < number.len() || word.trim_start_matches(['v', 'V']) == number);
+        is_version.then(|| number.to_owned())
+    };
+    words.filter_map(read).take(8).collect()
+}
+
+/// The actions that a workflow or an action uses, but not those in the checkout and no images.
+pub(crate) fn pins(name: &str, lines: &[String]) -> Vec<Pin> {
+    let mut found = Vec::new();
+    if !is_workflow(name, name.rsplit('/').next().unwrap_or(name)) {
+        return found;
+    }
+    for (number, line) in lines.iter().enumerate() {
+        let comment = line.match_indices('#').find(|(at, _)| line[..*at].ends_with([' ', '\t'])).map(|(at, _)| at);
+        let versions = versions(comment.map_or("", |at| &line[at..]));
+        for used in ACTION.captures_iter(line) {
+            let (Some(action), end) = (used.get(2), used.get_match().end()) else { continue };
+            let Some(reference) = REFERENCE.find(&line[end..]) else { continue };
+            let (action, reference) = (action.as_str(), reference.as_str());
+            let is_commit = reference.len() == 40 && reference.bytes().all(|byte| byte.is_ascii_hexdigit());
+            let text = match is_commit {
+                true => format!("action:{action} is at another commit, and its version is not new"),
+                false => format!("action:{action} was at a full commit and is at {reference}"),
+            };
+            found.push(Pin {
+                action: action.to_lowercase(),
+                reference: if is_commit { reference.to_lowercase() } else { reference.to_owned() },
+                is_commit,
+                versions: Rc::clone(&versions),
+                item: Item::at(name, number + 1, &text),
+            });
+        }
+    }
+    found
+}
+
 /// The dependencies that `dependencies` does not read, and some that it reads.
 pub(crate) fn more(name: &str, lines: &[String]) -> BTreeSet<String> {
     let base = name.rsplit('/').next().unwrap_or(name);
@@ -184,8 +343,12 @@ pub(crate) fn more(name: &str, lines: &[String]) -> BTreeSet<String> {
         })
     };
     match base {
-        "go.mod" => go_mod(lines, go_words, |line| !INDIRECT.is_match(line)),
-        _ if REQUIREMENTS_FILE.is_match(name) => lines.iter().filter_map(address).collect(),
+        "go.mod" => [required, replaced].into_iter().flat_map(|read| go_mod(lines, go_words, read)).collect(),
+        "package.json" | "pyproject.toml" | "Cargo.toml" => sources(base, &lines.join("\n")).unwrap_or_default(),
+        _ if REQUIREMENTS_FILE.is_match(name) => {
+            let option = |line: &String| Some(format!("pip:index {}", origin(&OPTION_ADDRESS.captures(line)?[1])));
+            lines.iter().filter_map(|line| address(line).or_else(|| option(line))).collect()
+        }
         _ if is_workflow(name, base) => unnamed(lines),
         _ => BTreeSet::new(),
     }
@@ -214,8 +377,8 @@ pub(crate) fn go_hidden<'a>(files: &'a [Tracked], budget: &Budget) -> Option<BTr
     let mut found = BTreeMap::new();
     for (folder, names) in imports {
         let file = mods[folder];
-        let direct = go_mod(&file.lines, go_words, |line| !INDIRECT.is_match(line));
-        let all = go_mod(&file.lines, go_words, |_| true);
+        let direct = go_mod(&file.lines, go_words, required);
+        let all = go_mod(&file.lines, go_words, |verb, args, _| required(verb, args, ""));
         // The parts of a very long name would take long to look up, and no real package has one.
         for name in names.into_iter().filter(|name| name.len() <= 255 && all.len() > direct.len()) {
             budget.work((100 + name.len()) * (1 + name.matches('/').count()))?;
