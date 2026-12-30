@@ -42,7 +42,7 @@ fn a_new_action_is_asked_about_whoever_makes_it() {
     let node = |more: &str| workflow(&format!("      - uses: actions/setup-node@{SHA} # v6\n{more}"));
     let more = "        with:\n          node-version: ${{ matrix.node }}\n";
     assert_eq!(stops(&[(CI, &node(""))], &[(CI, &node("")), (".github/workflows/z.yml", &node(more))]), NONE);
-    assert_eq!(stops(&[(CI, &node(""))], &[(CI, &node("").replace("aaa", "bbb"))]), NONE);
+    assert_eq!(stops(&[(CI, &node(""))], &[(CI, &node("").replace("aaa", "bbb").replace("v6", "v7"))]), NONE);
 }
 
 #[test]
@@ -113,6 +113,8 @@ fn a_new_kind_of_item_pays_only_for_its_own_kind() {
     assert_eq!(swap(hidden, &[evil], &|repo| _ = repo.write(hidden, &big)), ["unmeasured_files"]);
     let sample = "tests/a.bin";
     assert_eq!(swap(sample, &[evil], &|repo| _ = repo.write(sample, &big)), ["unmeasured_files"]);
+    let more = format!("{big}#");
+    assert_eq!(stops(&[(hidden, &big)], &[(hidden, &more)]), NONE, "an edit of a file without code");
     // A large file that gets another name is no new one.
     assert_eq!(swap("old.py", &[evil], &|_| ()), NONE);
     assert_eq!(
@@ -319,7 +321,7 @@ fn an_open_job_name_holds_the_jobs_that_it_needs() {
     let repo = Repo::new(&[(name, &of("echo one"))]);
     let base = repo.measure();
     let shown: Vec<&str> = base.more["gate_workflow"].iter().map(slopgate::Item::text).collect();
-    assert_eq!(shown, [".github/workflows/a.yml: the name of a job is open: slop${{ needs.plan.outputs.x }}"]);
+    assert_eq!(shown, [".github/workflows/a.yml: a job can get the name of the gate: slop${{ needs.plan.outputs.x }}"]);
     repo.commit(&[(name, &of("echo two"))], "change");
     assert_eq!(failing(&base, &repo.measure()), ["gate_workflow"]);
 }
@@ -368,4 +370,31 @@ fn a_job_name_that_nobody_can_follow_holds_the_whole_workflow() {
 fn a_workflow_outside_its_folder_is_none() {
     let text = "on: push\njobs:\n  test:\n    name: slop${{ inputs.x }}\n    steps:\n      - run: slopgate\n";
     assert_eq!(keys(&measured(&[("docs/a.yml", text)]), "gate_workflow").len(), 0);
+}
+
+#[test]
+fn a_job_with_the_name_of_the_gate_in_another_case_counts() {
+    let found = |job: &str| {
+        let text = format!("name: Slopgate docs\non: push\njobs:\n  test:\n    steps: []\n  {job}\n    steps: []\n");
+        let found = measured(&[(".github/workflows/a.yml", &text)]);
+        found.all("gate_workflow").iter().map(|item| item.line).collect::<Vec<_>>()
+    };
+    assert_eq!(found("Slopgate:"), [6]);
+    assert_eq!(found("\"SLOPGATE\":"), [6]);
+    assert_eq!(found("a:\n    name: 'SlopGate' # x"), [7]);
+    assert_eq!(found("a:\n    name: Slop${{ inputs.x }}"), [7]);
+    for job in ["a:", "Slopgate:\n    name: other", "a:\n    name: Slopgate docs", "a:\n    if: Slopgate"] {
+        assert_eq!(found(job), [0; 0], "{job}");
+    }
+}
+
+#[test]
+fn an_edit_of_a_manifest_that_nobody_can_read_counts() {
+    let text = |name: &str| format!("{{\"dependencies\": {{\"{name}\": \"1\"}},}}\n");
+    let of = |text: &str| measured(&[("web/package.json", text), ("a.py", "x = 1\n")]);
+    let base = of(&text("a"));
+    assert_eq!(keys(&base, "unmeasured_files"), ["web/package.json: cannot be read"]);
+    assert_eq!(failing(&base, &of(&text("b"))), ["unmeasured_files"]);
+    assert_eq!(failing(&base, &of(&text("a"))), [""; 0]);
+    assert_eq!(failing(&base, &of("{}\n")), [""; 0]);
 }

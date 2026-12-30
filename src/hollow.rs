@@ -20,7 +20,7 @@ pattern!(RS_MARK, r"^\s*#\[(\w+::)?test\b");
 // Only what is off without a condition: a test that needs another system may say when it runs.
 pattern!(
     OFF,
-    r"^\s*(?:@(?:unittest\.)?skip\b|@pytest\.mark\.skip\b|#\[ignore\s*\]|x(?:it|test|describe)\(|(?:it|test|describe)\.(?:skip|todo|only)\(|(?:describe|it|test)\(.*\{\s*skip:\s*true)"
+    r"^\s*(?:@(?:unittest\.)?skip\b|@pytest\.mark\.skip\b|#\[ignore\s*\]|x(?:it|test|describe)\(|(?:it|test|describe)\.(?:skip|todo|only)\(|(?:describe|it|test)\(.*\{\s*(?:skip|todo):\s*true)"
 );
 // Who says why keeps the test in sight. The text of `it.skip` is only its name.
 pattern!(
@@ -482,9 +482,6 @@ pub(crate) fn find(files: &[Tracked], budget: &Budget, found: &mut Vec<Item>) ->
             }
         }
         let tests = shares.get_mut(file.name.as_str()).and_then(|share| tests(file, share));
-        if budget.is_spent() {
-            return None;
-        }
         let Some(tests) = tests else {
             unread.insert(file.name.clone());
             continue;
@@ -512,9 +509,6 @@ pub(crate) fn find(files: &[Tracked], budget: &Budget, found: &mut Vec<Item>) ->
             if let Some(why) = why(test, twin, names) {
                 add(&file.name, test.line, &format!("{why}: {}", test.name))?;
             }
-        }
-        if budget.is_spent() {
-            return None;
         }
     }
     Some(unread)

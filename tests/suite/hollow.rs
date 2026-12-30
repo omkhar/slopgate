@@ -115,8 +115,12 @@ fn a_test_that_is_switched_off() {
     }
     let needs = "\tif testing.Short() {\n\t\tt.Skip(\"slow\")\n\t}\n";
     assert_eq!(go(&format!("func TestRun(t *testing.T) {{\n{needs}{check}")).len(), 0);
-    for off in ["it.skip('a', () => expect(run()).toBe(1));", "test('a', { skip: true }, () => expect(run()).toBe(1));"]
-    {
+    for off in [
+        "it.skip('a', () => expect(run()).toBe(1));",
+        "test('a', { skip: true }, () => expect(run()).toBe(1));",
+        "test('a', { todo: true }, () => expect(run()).toBe(1));",
+        "it.todo('a');",
+    ] {
         assert_eq!(javascript(&format!("{off}\n")), [format!("test/run.test.js: switched off: {off}")]);
     }
     assert_eq!(javascript("test('a', { skip: !process.env.NET }, () => expect(run()).toBe(1));\n").len(), 0);

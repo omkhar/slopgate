@@ -39,6 +39,14 @@ pattern!(PLAIN_KEY, r#"^["']?[\w-]+["']?\s*:(?:\s|$)"#);
 pattern!(JOBS, r#"^["']?jobs["']?\s*:"#);
 pattern!(IN_ONE_LINE, r#"^(?:[{?*&!]|["']?[\w-]+["']?\s*:\s*(?:[&!]\S*\s+)*\{\s*[^}\s])"#);
 pattern!(JOB_NAME, r#"^["']?name["']?\s*:(.*)$"#);
+// The container of a job, or the image of it or of a service. A bracket after the key opens a list of other keys.
+pattern!(
+    IMAGE,
+    r#"(?:^["']?container|(?:^|[{,]\s*)["']?(image))["']?\s*:\s*(?:[&!]\S*\s+)*((?:\$\{\{[^{}]*\}\}|[^\s{},])*)"#
+);
+pattern!(ACTION_FILE, r"(?:^|/)action\.ya?ml$");
+// A part of a container or of the services that stands elsewhere.
+pattern!(ALIAS, r#"[:{,\[]\s*\*[^\s*]"#);
 pattern!(MATRIX_NAME, r#"^["']?\$\{\{ *matrix\.[\w.-]+ *\}\}["']?$"#);
 // GitHub looks for the end of an expression outside its strings.
 pattern!(EXPRESSION, r"\$\{\{(?:'[^']*'|[^'}]|\}[^}])*(?:\}\}|$)");
@@ -60,12 +68,43 @@ pub(crate) fn unescaped(text: &str) -> Cow<'_, str> {
 #[derive(Default)]
 struct Job {
     id: String,
+    line: usize,
     name: Option<(usize, String)>,
     made: DefaultHasher,
     needs: BTreeSet<String>,
     alias: bool,
     open_matrix: bool,
+    images: BTreeSet<String>,
+    /// Whether an image is not in its line, and whether it can stand outside of the job.
+    unread: bool,
+    outside: bool,
     text: DefaultHasher,
+}
+
+/// The images that a line in the container or the services of a job names, each as an item that no image of a step pays for.
+/// Nothing when one is not in this line.
+fn images_in(key: &str) -> Option<Vec<String>> {
+    let mut found = Vec::new();
+    for hit in IMAGE.captures_iter(key) {
+        if hit[2].matches(['"', '\'']).count() % 2 == 1 {
+            return None;
+        }
+        let image = hit[2].trim_matches(['"', '\'']);
+        // A dollar at the end is an expression that this does not follow.
+        if image.is_empty() || image.starts_with(['#', '|', '>']) || image.ends_with('$') {
+            // The keys of a container can start in the next line, and the name of an image may not.
+            if hit.get(1).is_some() || image.ends_with('$') {
+                return None;
+            }
+            continue;
+        }
+        // Without the digest and the tag, as for an image that a step uses.
+        let name = image.strip_prefix("docker://").unwrap_or(image).split('@').next().unwrap_or_default();
+        let tag = name.rfind('/').unwrap_or(0);
+        let end = name[tag..].find(':').map_or(name.len(), |at| tag + at);
+        found.push(format!("action:docker://{} of a job", &name[..end]));
+    }
+    Some(found)
 }
 
 /// The jobs of a workflow, or nothing when a key in it is not written out, so that nobody can say what the jobs are.
@@ -81,6 +120,8 @@ fn jobs(text: &[String]) -> Option<Vec<Job>> {
     let mut jobs: Vec<Job> = Vec::new();
     // The columns of the jobs and of the keys of one job. A string can go on further left, so nothing resets the first.
     let (mut inside, mut first, mut keys, mut strategy, mut named) = (false, None, usize::MAX, false, false);
+    // Whether the lines belong to the container or the services of the job.
+    let mut runs = false;
     let lines = text.iter().enumerate();
     for (number, line) in lines.flat_map(|(number, line)| line.split(LINE_ENDS).map(move |line| (number, line))) {
         let key = unescaped(line.trim_start_matches(' '));
@@ -102,15 +143,17 @@ fn jobs(text: &[String]) -> Option<Vec<Job>> {
             if IN_ONE_LINE.is_match(&key) {
                 return None;
             }
-            (keys, strategy, named) = (usize::MAX, false, false);
+            (keys, strategy, named, runs) = (usize::MAX, false, false, false);
             let id = key.split(':').next().unwrap_or_default().trim_matches(['"', '\'', ' ']).to_owned();
-            jobs.push(Job { id, ..Job::default() });
+            jobs.push(Job { id, line: number, ..Job::default() });
         } else if inside && column <= keys && !key.starts_with('-') {
             if key.starts_with(['?', '*', '&', '!']) {
                 return None;
             }
             keys = column;
-            strategy = key.trim_start_matches(['"', '\'']).starts_with("strategy");
+            let bare = key.trim_start_matches(['"', '\'']);
+            strategy = bare.starts_with("strategy");
+            runs = bare.starts_with("container") || bare.starts_with("services");
             let name = JOB_NAME.captures(&key).map(|found| (number, found[1].trim().to_owned()));
             named = name.is_some();
             if named && std::mem::replace(&mut jobs.last_mut()?.name, name).is_some() {
@@ -119,6 +162,12 @@ fn jobs(text: &[String]) -> Option<Vec<Job>> {
         }
         if let Some(job) = jobs.last_mut() {
             line.hash(&mut job.text);
+            if runs {
+                let images = images_in(&key);
+                job.outside |= ALIAS.is_match(&key);
+                job.unread |= job.outside || images.is_none();
+                job.images.extend(images.into_iter().flatten());
+            }
             job.open_matrix |= strategy && key.contains(['$', '*']);
             if strategy || named {
                 key.hash(&mut job.made);
@@ -140,7 +189,7 @@ fn open_job_names(text: &[String]) -> Option<Vec<(usize, String)>> {
     let whole = std::cell::OnceCell::new();
     let mut found = Vec::new();
     for job in &jobs {
-        let Some((number, name)) = &job.name else { continue };
+        let (number, name) = job.name.as_ref().map_or((&job.line, &job.id), |(number, name)| (number, name));
         if !could_be_gate(name) || !(open_matrix || !MATRIX_NAME.is_match(name)) {
             continue;
         }
@@ -153,18 +202,22 @@ fn open_job_names(text: &[String]) -> Option<Vec<(usize, String)>> {
             || name.matches('"').count() % 2 == 1
             || name.matches('\'').count() % 2 == 1;
         let made = if elsewhere { *whole.get_or_init(|| hash(text)) } else { hash((job.made.finish(), needed)) };
-        found.push((number + 1, format!("the name of a job is open: {name} {made:016x}")));
+        found.push((number + 1, format!("a job can get the name of the gate: {name} {made:016x}")));
     }
     Some(found)
 }
 
-/// Whether a job name with an expression, or one that is not in its line, can become the name of the gate.
+/// Whether a job name has the letters of the gate in another case, or can become that name when it has an expression or is not
+/// in its line.
 fn could_be_gate(name: &str) -> bool {
     if name.is_empty() || name.starts_with(['#', '*', '&', '!', '|', '>']) {
         return true;
     }
+    let name = name.to_ascii_lowercase();
     let parts: Vec<&str> = EXPRESSION.split(name.trim_start_matches(['"', '\''])).collect();
-    let [first, middle @ .., last] = &parts[..] else { return false };
+    let [first, middle @ .., last] = &parts[..] else {
+        return name.split(" #").next().unwrap_or_default().trim_matches([' ', '"', '\'']) == GATE_NAME;
+    };
     let last = last.split(" #").next().unwrap_or_default().trim_end_matches([' ', '"', '\'']);
     let rest = GATE_NAME.strip_prefix(*first).and_then(|rest| rest.strip_suffix(last));
     rest.is_some_and(|rest| middle.iter().try_fold(rest, |rest, part| Some(rest.split_once(*part)?.1)).is_some())
@@ -230,7 +283,19 @@ fn gate(file: &Tracked, lines: &[String], executable: bool, long: &mut Vec<(usiz
 fn dependencies(file: &Tracked, odd: Option<&[String]>) -> Vec<String> {
     let found = std::iter::once(&file.lines[..]).chain(odd).flat_map(|lines| manifest::more(&file.name, lines));
     let known = odd.map(|lines| manifest::dependencies(&file.name, lines));
-    found.chain(known.into_iter().flatten()).collect()
+    // `gate` compares a workflow without known jobs as a whole. It reads no images, so none of them changes what it finds.
+    let jobs = WORKFLOW.is_match(&file.name).then(|| jobs(&file.lines)).flatten().unwrap_or_default();
+    let whole = if jobs.iter().any(|job| job.outside) { hash(&file.lines) } else { 0 };
+    let images = jobs.into_iter().flat_map(|job| {
+        let text = hash((job.text.finish(), if job.outside { whole } else { 0 }));
+        let unread =
+            job.unread.then(|| format!("action:an image of the job {} is not in its line {text:016x}", job.id));
+        job.images.into_iter().chain(unread)
+    });
+    // The image that an action itself runs in.
+    let own = file.lines.iter().filter(|line| ACTION_FILE.is_match(&file.name) && line.contains("docker://"));
+    let own = own.filter_map(|line| images_in(line.trim_start())).flatten();
+    found.chain(known.into_iter().flatten()).chain(images).chain(own).collect()
 }
 
 /// Whether copies in this file count. Samples that tests read look alike on purpose.
@@ -252,14 +317,15 @@ impl Found {
         Some(())
     }
 
-    /// A file that nobody can read. Another blob of it is another item, because nobody has seen what an edit adds.
+    /// A file that nobody can read. Another blob of code, of a manifest or of a link is another item, because nobody has seen
+    /// what an edit adds.
     fn hide(&mut self, name: &str, why: &str, blobs: &BTreeMap<&str, &str>) -> Option<()> {
         let blob = blobs.get(name).copied().unwrap_or_default();
-        let elsewhere = !blob.starts_with("100") || name == MODULES;
-        let key = if is_code(name) && !elsewhere {
+        let odd = !blob.starts_with("100") || name == MODULES || why == "manifest";
+        let key = if is_code(name) && !odd {
             format!("{why} {blob}")
         } else {
-            format!("{} {why} {}", printable(name), if elsewhere { blob } else { "" })
+            format!("{} {why} {}", printable(name), if odd { blob } else { "" })
         };
         self.add("unmeasured_files", Item { key, ..Item { shown: Some(Item::unread(name).key), ..Item::unread(name) } })
     }
@@ -272,7 +338,13 @@ impl Found {
     }
 
     /// What one file has: marks, settings, dependencies, the gate, packages and code that does nothing.
-    fn in_file<'a>(&mut self, file: &'a Tracked, blob: &str, deps: &mut BTreeMap<String, &'a str>) -> Option<()> {
+    fn in_file<'a>(
+        &mut self,
+        file: &'a Tracked,
+        blob: &str,
+        deps: &mut BTreeMap<String, &'a str>,
+        pins: &mut Vec<manifest::Pin>,
+    ) -> Option<()> {
         let late = file.kind == Kind::Late;
         let split = |ends: &[char]| -> Vec<String> {
             file.lines.iter().flat_map(|line| line.split(ends)).map(str::to_owned).collect()
@@ -286,6 +358,9 @@ impl Found {
                 self.budget.keep(100 + key.len())?;
                 deps.entry(printable(&key)).or_insert(&file.name);
             }
+            let new = manifest::pins(&file.name, &lines);
+            self.budget.keep(new.iter().map(|pin| 300 + 2 * (pin.action.len() + file.name.len())).sum())?;
+            pins.extend(new);
         }
         let known = if late { Vec::new() } else { lint_config(&file.name, &lines, false) };
         let known: BTreeSet<usize> = known.into_iter().collect();
@@ -301,7 +376,7 @@ impl Found {
             let item = |mark: Option<regex::Match>| {
                 let said = mark.map_or(&line[..], |found| &line[found.start()..]);
                 let said = said.split("*/").next().unwrap_or(said).split("-->").next().unwrap_or(said).trim();
-                let shown = Item::at(&file.name, number + 1, line.trim());
+                let shown = Item::at(&file.name, 0, line.trim());
                 Item { shown: Some(shown.key), ..Item::at(&file.name, number + 1, said) }
             };
             let (security, other) = (SECURITY_SUPPRESSION.is_match(line), SUPPRESSION.is_match(line));
@@ -371,7 +446,12 @@ impl Found {
         let files = &*files;
         let mut deps: BTreeMap<String, &str> = BTreeMap::new();
         for file in files {
-            self.in_file(file, blobs.get(file.name.as_str()).copied().unwrap_or_default(), &mut deps)?;
+            self.in_file(
+                file,
+                blobs.get(file.name.as_str()).copied().unwrap_or_default(),
+                &mut deps,
+                &mut measured.pins,
+            )?;
         }
         deps.extend(manifest::go_hidden(files, &self.budget)?);
         let known: HashSet<&str> = measured.of("dependencies").iter().map(|item| item.key.as_str()).collect();
@@ -445,9 +525,9 @@ pub(crate) fn find(
     measured: &mut Measured,
 ) {
     let mut found = Found { items: BTreeMap::new(), budget };
-    if found.fill(files, unread, blobs, measured).is_none() || found.budget.is_spent() {
+    if found.fill(files, unread, blobs, measured).is_none() {
         // What was found so far stays. Nobody has seen the rest, so any other entry in the index is another item.
-        (measured.copies, measured.copied_files) = (Vec::new(), Vec::new());
+        (measured.copies, measured.copied_files, measured.is_cut) = (Vec::new(), Vec::new(), true);
         let all = hash(blobs);
         let item = Item::at("the whole checkout", 0, "too much to read");
         let key = format!("{} {all:016x}", item.key);
