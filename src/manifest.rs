@@ -349,6 +349,9 @@ pub(crate) fn pins(name: &str, lines: &[String]) -> Vec<Pin> {
     found
 }
 
+/// The start of each item that `in_parts` finds.
+pub(crate) const IN_PARTS: &str = "pip:not written out ";
+
 /// What a list of requirements does not write out: an address that a backslash splits, or an option or an address in a variable.
 fn in_parts(lines: &[String], found: &mut BTreeSet<String>) {
     // The lines of one command, with the backslashes in it. A comment has a blank before it.
@@ -376,7 +379,7 @@ fn in_parts(lines: &[String], found: &mut BTreeSet<String>) {
                 (option.starts_with('-') && !is_plain && !is_extra) || head.contains('@') || is_whole
             });
             if is_split || is_held {
-                found.insert(format!("pip:not written out {}", origin(&bare)));
+                found.insert(format!("{IN_PARTS}{}", origin(&bare)));
             }
             last = word;
             before = if bare.is_empty() { before } else { bare };

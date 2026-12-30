@@ -434,3 +434,12 @@ fn a_command_that_goes_on_after_a_pipe_or_after_the_file() {
         assert_eq!(failed.len(), 1, "{old}");
     }
 }
+
+#[test]
+fn a_download_in_a_line_of_the_longest_length_counts() {
+    for end in ["| sh", "|(bash", "| \"bash\"", "| command bash", "| cat | sh"] {
+        let line = format!("curl {}{end}", "a".repeat(4095 - "curl ".len() - end.len()));
+        let found = unpinned(&[("a.sh", &line), ("b.sh", "pip install foo\n")]);
+        assert_eq!(found.len(), 2, "{end}");
+    }
+}

@@ -142,11 +142,14 @@ fn has_own_script(shell: &regex::Captures, text: &str) -> bool {
     OWN_SCRIPT.is_match(rest) && !RUNS_AGAIN.is_match(rest)
 }
 
+/// The start of the item of a download that only the newer patterns read.
+const MARK: &str = "run: ";
+
 /// The item of a download and of the program at the start of `text` that runs it. One that only the newer patterns read has a
 /// mark that no other item starts with, because the same words can also come from another place to cut them.
 fn run(download: &str, between: &str, text: &str) -> Option<String> {
     let plain = RUNS_INPUT.captures(text).filter(|_| is_plain(download));
-    let mark = if plain.is_some() { "" } else { "run: " };
+    let mark = if plain.is_some() { "" } else { MARK };
     let hit = plain.or_else(|| MORE_RUNS.captures(text).filter(|hit| !has_own_script(hit, text)))?;
     // A dash with a quote keeps it, so that it does not pay for a plain one.
     let ends = |c: char| hit.get(2).is_none() && (c.is_whitespace() || ";&|)>#\"'`".contains(c));
@@ -162,7 +165,8 @@ fn downloads(line: &str) -> impl Iterator<Item = (&str, &str)> {
 /// The downloads that a program gets which `PIPED` does not know. So the text of one never is the text of another item.
 fn piped(line: &str) -> impl Iterator<Item = String> {
     let texts = downloads(line).filter_map(|(download, rest)| run(download, "", rest));
-    texts.filter(|text| PIPED.find(text).is_none_or(|known| known.start() > 0))
+    // With a mark a text can be longer than a pattern takes, and `PIPED` never starts at one.
+    texts.filter(|text| text.starts_with(MARK) || PIPED.find(text).is_none_or(|known| known.start() > 0))
 }
 
 /// The unpinned packages that one line fetches, and whether a manifest names each.

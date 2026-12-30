@@ -487,9 +487,11 @@ impl Found {
         let lines = if odd.is_some() { Cow::Owned(split(&['\r'])) } else { Cow::Borrowed(&file.lines[..]) };
         if !late && file.kind != Kind::Test {
             for dep in dependencies(file, odd.as_deref()) {
+                // The names in a `go.mod` can hold any text, but no older item has the end of a line in it.
+                let end = if dep.starts_with(manifest::IN_PARTS) { "\n" } else { "" };
                 let key = if dep.starts_with("action:") { dep } else { format!("{}: {dep}", file.name) };
                 self.budget.keep(100 + key.len())?;
-                deps.entry(printable(&key)).or_insert(&file.name);
+                deps.entry(printable(&key) + end).or_insert(&file.name);
             }
             let new = manifest::pins(&file.name, &lines);
             self.budget.keep(new.iter().map(|pin| 300 + 2 * (pin.action.len() + file.name.len())).sum())?;
@@ -590,7 +592,8 @@ impl Found {
         let known: HashSet<&str> = measured.of("dependencies").iter().map(|item| item.key.as_str()).collect();
         // The name of a package can hold any text, and with a blank it is not the one that another item has.
         for (key, file) in deps.into_iter().filter(|(key, _)| key.contains(" from ") || !known.contains(key.as_str())) {
-            self.add("dependencies", Item { key, shown: None, file: file.to_owned(), line: 0 })?;
+            let shown = key.strip_suffix('\n').map(str::to_owned);
+            self.add("dependencies", Item { key, shown, file: file.to_owned(), line: 0 })?;
         }
 
         let Self { items, budget } = self;

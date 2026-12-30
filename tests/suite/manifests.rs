@@ -714,3 +714,14 @@ fn the_image_that_an_action_runs_in_counts() {
     assert!(asks(name, &of("docker://good/x:1"), step));
     assert_eq!(keys(&measured(&[("act/a.yml", &of("docker://good/x:1"))]), "dependencies").len(), 0);
 }
+
+#[test]
+fn an_option_in_a_variable_pays_for_no_replaced_module() {
+    let folder = "go.mod: go:a from `x";
+    let base = [(format!("{folder}/requirements.txt"), "${X}`\n"), ("go.mod".to_owned(), "module m\n")];
+    let replaced = "module m\nreplace a => `x/requirements.txt: pip:not written out ${X}`\n";
+    let read = |module| measured(&[(base[0].0.as_str(), base[0].1), ("go.mod", module)]);
+    let (before, after) = (read("module m\n"), read(replaced));
+    assert_eq!(keys(&before, "dependencies"), [format!("{folder}/requirements.txt: pip:not written out ${{X}}`")]);
+    assert_eq!(failing(&before, &after), ["dependencies"]);
+}
