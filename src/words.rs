@@ -12,7 +12,7 @@ pattern!(
 pattern!(BEFORE, r"^(?:-.*|run:|RUN|if|then|else|do|!|\{|\w+=.*|sudo|env|timeout|nice|nohup|exec|command|\d.*)$");
 pattern!(TAKES_NEXT, r"^-(?:[ugpChTUrt]|-(?:user|group|host|prompt|chdir|unset))$");
 pattern!(READS, r"^(?:[\w./]*/)?(?:(?:ba|z|da|k)?sh|python[\d.]*|perl|node|ruby|php)$");
-// A file that is no program by its name. One with the mode of a program counts nevertheless.
+// A file that is no program by its name. It counts when some file got the mode of a program.
 pattern!(
     DATA,
     r"(?i)\.(?:json[lc]?|geojson|ya?ml|toml|ini|cfg|conf|csv|tsv|xml|txt|md|html?|pem|crt|cer|key|gpg|asc|sig|zip|gz|tgz|xz|txz|bz2|tbz2?|zst|tar|whl|deb|rpm|sql|db|sqlite3?|parquet|pdf|png|jpe?g|gif|svg|ico|woff2?|ttf)$"
@@ -25,6 +25,8 @@ pattern!(
 // What a download can go through and still be a script.
 pattern!(FILTER, r"^(?:tee|cat|sed|tr|base64|gunzip|gzip|zcat|unxz|xz|bunzip2|bzip2|zstd)$");
 pattern!(SAVES, r"^(--output(?:-document)?(?:=|$)|-[a-zA-Z]*[oO]|>>?)(.*)$");
+// Any other mode that can make a program, of files with any names.
+pattern!(ANY_MODE, r"[+=][^,]*[xXugo]");
 pattern!(MODE, r"^(?:[augo]*\+[rw]*x|(?:-m|--mode=)?[0-7]*[1357][0-7]*)$");
 // An address that stays the same or is on this machine, and one that does not. With a variable, only the second can tell.
 pattern!(FIXED, r"\d\.\d|20\d\d-?\d\d-?\d\d|[0-9a-f]{40}|/releases/download/[a-z]?\d+/|//localhost\b");
@@ -70,11 +72,7 @@ fn commands(line: &str) -> Vec<Command> {
 fn script<'a>(path: &'a str, rest: &'a [String]) -> Option<&'a str> {
     let mut rest = rest.iter().map(String::as_str);
     if !READS.is_match(path) {
-        return if matches!(path, "source" | ".") {
-            rest.next()
-        } else {
-            Some(path).filter(|path| path.contains('/') && !DATA.is_match(path))
-        };
+        return if matches!(path, "source" | ".") { rest.next() } else { Some(path).filter(|path| path.contains('/')) };
     }
     // The letters of the options before a text that runs, before what the input is, and before a value.
     let (text, input, value) = if path.ends_with("sh") { ("c", "s", "oO") } else { ("cemnpr", "", "WX") };
@@ -113,14 +111,15 @@ fn bare(file: &str) -> &str {
     file.trim_start_matches("./")
 }
 
-/// The files that the last ten lines downloaded, each with the line, the address and whether it got the mode of a program.
-pub(crate) type Files = HashMap<String, (usize, String, bool)>;
+/// The files that the last ten lines downloaded, each with the line, the address, whether it got the mode of a program and
+/// whether it can have got it.
+pub(crate) type Files = HashMap<String, (usize, String, bool, bool)>;
 
 /// The items of a line, each with the line where it starts. An empty line is the end. `known` are those of the patterns.
 pub(crate) fn read(files: &mut Files, number: usize, line: &str, known: &[String]) -> Vec<(usize, String)> {
     let runs = |line: usize, from: &str| (line, format!("a download that runs: {from}\n"));
     let old = files.extract_if(|_, (start, ..)| line.is_empty() || *start + 10 < number);
-    let mut found: Vec<_> = old.filter(|(_, file)| file.2).map(|(_, (line, from, _))| runs(line, &from)).collect();
+    let mut found: Vec<_> = old.filter(|(_, file)| file.2).map(|(_, (line, from, ..))| runs(line, &from)).collect();
     if VERIFIES.is_match(line) {
         files.clear();
     }
@@ -131,8 +130,10 @@ pub(crate) fn read(files: &mut Files, number: usize, line: &str, known: &[String
         let new = input.filter(|from| *piped && script == Some("-") && !known.iter().any(|known| known.contains(from)));
         found.extend(new.map(|from| runs(number, from)));
         input = input.filter(|_| *piped && FILTER.is_match(path));
-        let file = script.and_then(|file| files.remove(bare(file)));
-        found.extend(file.map(|(line, from, _)| runs(line, &from)));
+        let is_data =
+            |file: &str| file == path && DATA.is_match(file) && files.get(bare(file)).is_some_and(|file| !file.3);
+        let file = script.filter(|file| !is_data(file)).and_then(|file| files.remove(bare(file)));
+        found.extend(file.map(|(line, from, ..)| runs(line, &from)));
         // A command between them on the same line. The name of its program can be two words.
         let digest = path.ends_with("openssl") && rest.first().is_some_and(|word| word.starts_with("sha"));
         if digest || words.iter().any(|word| VERIFIES.is_match(word)) {
@@ -140,16 +141,20 @@ pub(crate) fn read(files: &mut Files, number: usize, line: &str, known: &[String
         }
         // It writes a copy and hands the download on.
         if let Some(from) = input.filter(|from| path == "tee" && is_loose(from)) {
-            files.extend(rest.iter().map(|file| (bare(file).to_owned(), (number, from.to_owned(), false))));
+            files.extend(rest.iter().map(|file| (bare(file).to_owned(), (number, from.to_owned(), false, false))));
         }
-        let made = matches!(&path[..], "chmod" | "install") && rest.iter().any(|word| MODE.is_match(word));
+        let sets = matches!(&path[..], "chmod" | "install");
+        let made = sets && rest.iter().any(|word| MODE.is_match(word));
+        if made || sets && rest.iter().any(|word| ANY_MODE.is_match(word)) {
+            files.values_mut().for_each(|file| file.3 = true);
+        }
         for word in rest.iter().filter(|_| made) {
             files.entry(bare(word).to_owned()).and_modify(|file| file.2 = true);
         }
         match download(path, rest).filter(|_| matches!(&path[..], "curl" | "wget")) {
             Some((from, "-")) => input = Some(from),
             Some((from, file)) if is_loose(from) => {
-                files.insert(bare(file).to_owned(), (number, from.to_owned(), false));
+                files.insert(bare(file).to_owned(), (number, from.to_owned(), false, false));
             }
             _ => {}
         }

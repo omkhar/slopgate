@@ -112,6 +112,8 @@ pattern!(SHOWN, r#"^([^"'`\\{]*?)(?:(?:;|&&|\|\|)\s*echo\s+(?:"[^"`$\\]*"|'[^']*
 pattern!(HERE, r#"<<-?\s*(?:(\w+)|"(\w+)"|'(\w+)')"#);
 // These only write what they read, and nothing else in the line may run it.
 pattern!(WRITES, r"(?:^|[\s(])(?:cat|tee)\s[^;&|]*<<");
+// The start of a comment.
+pattern!(NOTE, r"[\s;&|()]#");
 pattern!(ESCAPED, r"\\.");
 // The same where it goes to the user.
 pattern!(SAYS, r"(?:^|[\s(])cat\s(?:[^;&|]|>&2)*<<");
@@ -400,7 +402,7 @@ pub(crate) fn find(file: &Tracked, long: &mut Vec<(usize, u64)>) -> Vec<(usize, 
         if let Some(part) = line.strip_suffix('\\').filter(|_| shell) {
             joined += part;
             apart += part;
-            apart += if part.contains(" #") { "\n" } else { "" };
+            apart += if NOTE.is_match(part) { "\n" } else { "" };
             continue;
         }
         joined += line;
@@ -435,15 +437,16 @@ pub(crate) fn find(file: &Tracked, long: &mut Vec<(usize, u64)>) -> Vec<(usize, 
             let read = if yaml { in_yaml(read) } else { read.into() };
             texts_here.extend_from_slice(&known);
             let apart = Some(apart.as_str()).filter(|text| text.contains('\n'));
+            let mut here: Vec<(usize, String)> = Vec::new();
             for text in [Some(&*read), apart].into_iter().flatten() {
-                let count = found.len();
-                for line in EXPRESSION.replace_all(text, "$$0").split('\n') {
-                    found.extend(words::read(&mut files, start + 1, line, &texts_here));
-                }
-                if found.len() > count {
-                    break;
+                let (text, count) = (EXPRESSION.replace_all(text, "$$0"), here.len());
+                for line in text.split('\n') {
+                    let more = words::read(&mut files, start + 1, line, &texts_here);
+                    let more: Vec<_> = more.into_iter().filter(|item| !here[..count].contains(item)).collect();
+                    here.extend(more);
                 }
             }
+            found.extend(here);
         }
         found.extend(known.into_iter().map(|package| (start + 1, package + end)));
         if shell && !read.trim().is_empty() {

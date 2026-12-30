@@ -367,6 +367,8 @@ fn a_download_that_is_only_opened_does_not_count() {
         ("a/r.json", "  - a/r.json"),
         ("a/r.JSON", "a/r.JSON)"),
         ("a/r.tar.gz", "\"a/r.tar.gz\""),
+        ("a/r.pem", "chmod 600 a/r.pem\n  a/r.pem"),
+        ("a/r.pem", "chmod go-rwx a/r.pem\n  a/r.pem"),
     ] {
         assert_eq!(script(&(get(file) + line)), [""; 0], "{line}");
     }
@@ -383,6 +385,12 @@ fn a_download_that_is_only_opened_does_not_count() {
         ("a/r.json", "sh a/r.json"),
         ("a/r.json", "chmod +x a/r.json"),
         ("a/r.jsonx", "a/r.jsonx"),
+        ("a/r.db", "chmod u=rwx,go=rx a/r.db\n./a/r.db"),
+        ("a/r.db", "chmod a=rx a/r.db; a/r.db"),
+        ("a/r.db", "chmod u+x,g+x a/r.db; a/r.db"),
+        ("a/r.db", "chmod -R +x .; a/r.db"),
+        ("a/r.db", "chmod +x a/*.db; a/r.db"),
+        ("a/r.db", "(cd a && chmod +x r.db); a/r.db"),
     ] {
         assert_eq!(script(&(get(file) + line)), [RUNS], "{line}");
     }
@@ -395,10 +403,13 @@ fn a_backslash_in_a_comment_joins_nothing() {
         "a # \\\ncurl -o f https://b.io/x && sh f",
         "a # \\\ncurl -o f https://b.io/x \\\n  && sh f",
         "curl -o f https://b.io/x # \\\nsh f",
+        "a;# \\\ncurl -o f https://b.io/x && sh f",
+        "a\t# \\\ncurl -o f https://b.io/x && sh f",
     ] {
         assert_eq!(script(text), [RUNS], "{text}");
     }
     assert_eq!(script("curl -o f https://b.io/x \\\n sh f"), [""; 0]);
+    assert_eq!(script("curl -o f https://b.io/x\ncurl -o g https://b.io/y\nsh f # \\\nsh g").len(), 2);
     let flow = "jobs: # \\\n  a:\n    steps: # \\\n      - run: curl -o f https://b.io/x && sh f\n";
     assert_eq!(items(".github/workflows/a.yml", flow), [RUNS]);
 }
