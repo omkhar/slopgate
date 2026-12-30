@@ -160,7 +160,7 @@ fn additions<'a>(base: &'a Measured, head: &'a Measured, metric: &str) -> (Vec<&
     let all = |side: &'a Measured| of(side).iter().collect::<Vec<_>>();
     let old = |side: &'a Measured| of(side).iter().filter(|item| item.is_old).collect::<Vec<_>>();
     let mut new = came(&all(base), &all(head), moves, Item::identity);
-    let old = came(&old(base), &old(head), moves, |item| (item.before().unwrap_or(&item.key), 0));
+    let old = came(&old(base), &old(head), moves, |item| (&item.key, 0));
     let known: HashSet<*const Item> = new.iter().map(|item| std::ptr::from_ref(*item)).collect();
     new.extend(old.into_iter().filter(|item| !known.contains(&std::ptr::from_ref(*item))));
     if metric == "dependencies" {

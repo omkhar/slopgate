@@ -174,11 +174,6 @@ impl Item {
         Self::at(file, 0, "cannot be read")
     }
 
-    /// The key that version 2.4.0 gives it, or nothing when that version does not find it.
-    fn before(&self) -> Option<&str> {
-        self.is_old.then(|| self.key.trim_end_matches('\n'))
-    }
-
     /// The key and where the name of its file ends in it, so that no name of another file makes the same item.
     fn identity(&self) -> (&str, usize) {
         let file = printable(&self.file);
