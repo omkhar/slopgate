@@ -762,3 +762,11 @@ fn an_odd_folder_pays_for_no_source_of_another_file() {
     let after = measured(&[("go.mod", "module m\nreplace a => `x/requirements.txt: pip:index https://e.io/x`\n")]);
     assert_eq!(failing(&read("module m\n"), &after), ["dependencies"]);
 }
+
+#[test]
+fn a_module_that_two_readers_find_is_one_item() {
+    // One reader sees a module that is called indirect, the other a line that ends before those words.
+    let go_mod = "module m\nrequire a.io/b v1.0.0 \u{2028}// indirect\n";
+    let found = measured(&[("go.mod", go_mod), ("x.go", "package x\n\nimport \"a.io/b\"\n")]);
+    assert_eq!(keys(&found, "dependencies"), ["go.mod: go:a.io/b"]);
+}
