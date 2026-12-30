@@ -33,6 +33,14 @@ pattern!(
         r#"(?:["']?uses["']?\s*:(?:\s|$)|["']uses["']\s*:|\?(?:\s|$)|\*[\w.-]+\s*:(?:\s|$)|"[^"]*\\(?:[^"]*"\s*:|$))"#
     )
 );
+// The same as version 2.5.0 has it. It never changes, because it says which items that version has too.
+pattern!(
+    OLD_USES_KEY,
+    concat!(
+        r#"(?:^\s*(?:-\s+)*|[\[{,]\s*)(?:[&!](?:<[^>\s"]*>|[^\s{}\[\],"]*)\s+)*"#,
+        r#"(?:["']?uses["']?\s*:(?:\s|$)|\?(?:\s|$)|\*[\w.-]+\s*:(?:\s|$)|"[^"]*\\(?:[^"]*"\s*:|$))"#
+    )
+);
 // GitHub reads a text in an expression as the key itself. In quotes and brackets it can go on in the next line.
 pattern!(
     EXPRESSION_KEY,
@@ -60,6 +68,8 @@ pattern!(VERSION, r"\d+(?:\.\d+)+[\w.+-]*");
 pattern!(LIST, r"(?:^|\s)-(?:[rc]|-req\w*|-con\w*)[\s=]*([^\s=]\S*)");
 pattern!(BUILT, r#"^\s*["']?image["']?\s*:\s+["']?([\w./-]+)["']?\s*(?:#.*)?$"#);
 // What says in a table of TOML that a package, or a registry, is not the usual one of this name.
+/// Those of version 2.5.0. They never change, because they say which items that version has too.
+const OLD_SOURCE_KEYS: [&str; 7] = ["git", "path", "url", "registry", "registry-index", "index", "package"];
 pattern!(
     SOURCE_KEY,
     r"^(?:git|path|url|registry|registry-index|index|package|source|replace-with|directory|local-registry|default)$"
@@ -232,14 +242,16 @@ fn npm_sources(name: &str, value: &serde_json::Value, found: &mut BTreeSet<Strin
 }
 
 /// The same for a table of a TOML file.
-fn table_sources<'a>(kind: &str, of: impl Iterator<Item = (&'a String, &'a Value)>) -> BTreeSet<String> {
+/// Each has whether version 2.5.0 knows its key.
+fn table_sources<'a>(kind: &str, of: impl Iterator<Item = (&'a String, &'a Value)>) -> BTreeSet<(String, bool)> {
     let mut found = BTreeSet::new();
     for (name, value) in of {
         // One package can have a list of them, each for another system.
         for value in value.as_array().map_or(std::slice::from_ref(value), Vec::as_slice) {
             for (key, source) in entries(Some(value)).filter(|(key, _)| SOURCE_KEY.is_match(key)) {
                 let source = source.as_str().map(origin);
-                found.extend(source.map(|source| format!("{kind}:{} from {key} {source}", word(name))));
+                let is_old = OLD_SOURCE_KEYS.contains(&key.as_str());
+                found.extend(source.map(|source| (format!("{kind}:{} from {key} {source}", word(name)), is_old)));
             }
         }
     }
@@ -252,6 +264,7 @@ fn sources(base: &str, text: &str) -> Option<BTreeSet<String>> {
     let newer = |source: String| printable(&source) + "\n";
     // Version 2.4.0 finds these with the text of another kind.
     let later = |source: String| printable(&source) + LATER;
+    let marked = |(source, is_old): (String, bool), end| printable(&source) + if is_old { end } else { "\n" };
     if base == "package.json" {
         let data: serde_json::Value = serde_json::from_str(text).ok()?;
         let overrides = [&data["overrides"], &data["resolutions"], &data["pnpm"]["overrides"]];
@@ -266,26 +279,28 @@ fn sources(base: &str, text: &str) -> Option<BTreeSet<String>> {
         let patches = table_sources("cargo", patches.chain(entries(data.get("replace")))).into_iter();
         let settings = ["source", "registries"].into_iter().flat_map(|key| entries(data.get(key)));
         let usual = data.iter().filter(|(key, _)| *key == "registry");
-        let settings = table_sources("cargo setting", settings.chain(usual)).into_iter().map(newer);
-        let found = table_sources("cargo", crates(&data)).into_iter().map(|source| printable(&source));
-        let patches = patches.map(|source| if base == "Cargo.toml" { later(source) } else { newer(source) });
+        let settings =
+            table_sources("cargo setting", settings.chain(usual)).into_iter().map(|source| marked(source, "\n"));
+        let found = table_sources("cargo", crates(&data)).into_iter().map(|source| marked(source, ""));
+        let end = if base == "Cargo.toml" { LATER } else { "\n" };
+        let patches = patches.map(|source| marked(source, end));
         return Some(found.chain(patches).chain(settings).collect());
     }
     let tool = |name: &str, key: &str| data.get("tool").and_then(|tool| tool.get(name)?.get(key));
-    let mut found = table_sources("pip", entries(tool("uv", "sources")));
     let specs = requires(&data);
     // Version 2.5.0 reads nothing in such a file.
     let end = if specs.is_none() { "\n" } else { "" };
+    let uv = table_sources("pip", entries(tool("uv", "sources"))).into_iter();
+    let mut found: BTreeSet<String> = uv.map(|source| marked(source, end)).collect();
     found.extend(specs.into_iter().flatten().filter_map(|spec| {
         let (name, address) = spec.split_once('@')?;
-        Some(format!("{} from {}", pip(name)?, origin(address.split_whitespace().next()?)))
+        Some(printable(&format!("{} from {}", pip(name)?, origin(address.split_whitespace().next()?))) + end)
     }));
-    let mut found: BTreeSet<String> = found.iter().map(|source| printable(source) + end).collect();
     let groups = members(tool("poetry", "group")).map(|group| group.get("dependencies"));
     let groups = groups.chain([tool("poetry", "dependencies"), tool("poetry", "dev-dependencies")]);
     let poetry: Vec<_> = groups.flat_map(entries).filter(|(name, _)| *name != "python").collect();
     found.extend(poetry.iter().filter_map(|(name, _)| Some(newer(format!("{} of Poetry", pip(name)?)))));
-    let others = table_sources("poetry", poetry.into_iter()).into_iter();
+    let others = table_sources("poetry", poetry.into_iter()).into_iter().map(|(source, _)| source);
     found.extend(others.filter(|item| !item.to_lowercase().ends_with(" from source pypi")).map(newer));
     for index in tool("poetry", "source").and_then(Value::as_array).into_iter().flatten() {
         let text = |key| index.get(key).and_then(Value::as_str);
@@ -426,7 +441,7 @@ fn unnamed(lines: &[String]) -> BTreeSet<String> {
         if USES_KEY.find_iter(line).any(|hit| unnamed(hit.start())) && !LOCAL_USE.is_match(line) {
             let next = lines[number + 1..].iter().map(|line| line.trim()).find(|line| !line.is_empty());
             // Version 2.5.0 only counts both.
-            let is_known = USES_KEY.find_iter(line).count() > ACTION.find_iter(line).count();
+            let is_known = OLD_USES_KEY.find_iter(line).count() > ACTION.find_iter(line).count();
             let end = if is_known { "" } else { "\n" };
             found.insert(format!("action:{} {}{end}", line.trim(), next.unwrap_or_default()));
         }

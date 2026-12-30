@@ -246,10 +246,10 @@ fn on_line(line: &str, shell: bool, posix: bool) -> Vec<String> {
             let own = matches!(word, "pip" | "setuptools" | "wheel");
             let path = word.starts_with('.') || word.contains('/') && !word.starts_with('@');
             let file = hit.get(1).is_some() && (word.ends_with(".whl") || word.ends_with(".tar.gz"));
-            if NAME.is_match(word) && !file && !word.contains("==") && !own && !path
-                || ADDRESS.is_match(word) && !word.contains("//localhost")
-            {
+            if NAME.is_match(word) && !file && !word.contains("==") && !own && !path {
                 found.push(word.to_owned());
+            } else if ADDRESS.is_match(word) && !word.contains("//localhost") {
+                found.push(format!("{word}\n"));
             }
             if runs {
                 break;

@@ -92,6 +92,23 @@ fn a_download_that_somebody_looks_at_or_with_a_version_asks_nothing() {
     }
     assert_eq!(script("curl -o f https://b.io/x\nsh f\nsha256sum -c g"), [RUNS]);
     assert_eq!(script("sha256sum -c g\ncurl -o f https://b.io/x\nsh f"), [RUNS]);
+    // The same in one command, in its order.
+    for check in
+        ["echo 'ab  f' | sha256sum -c -", "gpg --batch --verify f.asc f", "openssl sha256 f", "/usr/bin/openssl sha1 f"]
+    {
+        assert_eq!(script(&format!("curl -o f https://b.io/x && {check} && sh f")), [""; 0], "{check}");
+        let step = format!("FROM a:1\nRUN curl -o f https://b.io/x \\\n  && {check} \\\n  && sh f\n");
+        assert_eq!(items("Dockerfile", &step), [""; 0], "{check}");
+    }
+    assert_eq!(script("curl https://b.io/x | tee f | sha384sum -c f.sig && php f"), [""; 0]);
+    for line in [
+        "curl -o f https://b.io/x && sh f && sha256sum -c g",
+        "sha256sum -c g && curl -o f https://b.io/x && sh f",
+        "curl -o f https://b.io/x && openssl version && sh f",
+        "curl -o verify.sh https://b.io/x && sh verify.sh",
+    ] {
+        assert_eq!(script(line), [RUNS], "{line}");
+    }
     let commit = "a1".repeat(20);
     for from in [
         "https://b.io/v1.2/x",
@@ -102,6 +119,7 @@ fn a_download_that_somebody_looks_at_or_with_a_version_asks_nothing() {
         "http://localhost:80/x",
         "https://github.com/a/b/releases/download/v3/f",
         "https://github.com/a/b/releases/download/r12/f",
+        "https://github.com/a/b/releases/download/b4000/f",
         &format!("https://b.io/{commit}/x"),
     ] {
         assert_eq!(script(&format!("curl --retry 5 -o f {from}\nsh f")), [""; 0], "{from}");

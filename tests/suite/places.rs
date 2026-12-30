@@ -262,6 +262,8 @@ fn a_place_that_only_this_version_reads_pays_for_no_older_one() {
     let flow = |script: &str, end: &str| {
         format!("jobs:\n  a:\n    steps:\n      - run: |\n          cat <<E\n          {script}\n          E\n{end}")
     };
+    let split = |script: &str, end: &str| format!("jobs:\n  a:\n    steps:\n{script}{end}");
+    let (one, two) = ("- {name: '{\"uses\":x',", "&k uses: b/a@v1}");
     let uv = format!("[tool.uv.sources]\nfoo = {{ {git} }}\n");
     for (name, base, head) in [
         ("Cargo.toml", cargo(&format!("[source.foo]\n{git}")), cargo(&format!("[patch.crates-io]\nfoo = {{ {git} }}"))),
@@ -275,6 +277,11 @@ fn a_place_that_only_this_version_reads_pays_for_no_older_one() {
             ".github/workflows/w.yml",
             flow(step, ""),
             flow(",uses:a/b@v1", "      - uses:\n          !!str b/x@main # ,uses:a/b@v1 E\n"),
+        ),
+        (
+            ".github/workflows/w.yml",
+            split("      - run: |\n", &format!("          {one}\n          {two} - run: echo\n")),
+            split(&format!("      {one} {two}\n"), "      - run: echo\n"),
         ),
     ] {
         assert!(changed(name, &base, &head), "{base}\n{head}");
@@ -291,6 +298,12 @@ fn a_place_that_only_this_version_reads_pays_for_no_older_one() {
     let work = "replace b.io/a => ../a\n";
     for (old, new, text) in [(".cargo/config.toml", "Cargo.toml", patch.as_str()), ("go.work", "go.mod", work)] {
         assert!(failing(&measured(&[(old, text)]), &measured(&[(new, text)])).contains(&"dependencies"), "{old}");
+    }
+    for mark in
+        ["// revive:disable", "// lgtm[a]", "// trivy:ignore", "// TODO", "//nolint", "go install b.io/a@latest"]
+    {
+        let work = measured(&[("go.work", &format!("{mark}\n"))]);
+        assert!(work.more.values().all(Vec::is_empty), "{mark}");
     }
     let root = ("requirements.txt", "-r notes.txt\n");
     let (named, own) = (measured(&[root, ("notes.txt", "${A}\n")]), measured(&[("requirements-n.txt", "${A}\n")]));
