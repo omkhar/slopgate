@@ -371,6 +371,11 @@ fn another_source_of_a_known_package_counts() {
         ("requirements.txt", pip("--index-url ${A}"), pip("--index-url ${B}")),
         ("requirements.txt", pip("a @ ${A}"), pip("a @ ${B}://c.io/a")),
         ("requirements.txt", pip("--pre # ${A}"), pip("--pre ${A}")),
+        ("requirements.txt", pip(""), pip("${A}")),
+        ("requirements.txt", pip(""), pip("--pre \\\n  ${A}")),
+        ("requirements.txt", pip(""), pip("-f a${A}")),
+        ("requirements.txt", pip("a==1"), pip("a @ \\\n  ${A}")),
+        ("requirements.txt", pip("a @ x"), pip("a @b${A}")),
     ] {
         assert!(asks(name, &before, &after), "{before} {after}");
     }
@@ -400,6 +405,14 @@ fn another_source_of_a_known_package_counts() {
         ("requirements.txt", pip("-ihttps://b.io/simple"), pip("--extra-index-url=https://b.io/simple")),
         ("requirements.txt", pip(""), pip("-r other.txt\n--no-index\na --hash=sha256:b")),
         ("requirements.txt", pip("a==1 \\\n  --hash=b"), pip("a==2 \\\n  --hash=c \\\n  --hash=d # https:\\")),
+        ("requirements.txt", pip("b"), pip("b==${A}")),
+        ("requirements.txt", pip("b"), pip("b == ${A}")),
+        ("requirements.txt", pip("b"), pip("b >= 1, < ${A}")),
+        ("requirements.txt", pip("b"), pip("b > ${A}")),
+        ("requirements.txt", pip("b"), pip("b==1.${A}")),
+        ("requirements.txt", pip("b"), pip("b[${A}] ; ${B} == \"x\" and python_version in ${C}")),
+        ("requirements.txt", pip(""), pip("-r a${A}.txt\n--requirement=${A}\n-c ${A}\n--constraint ${A}")),
+        ("requirements.txt", pip("b==1"), pip("b==1 --hash=sha256:${A}")),
         ("requirements.txt", pip(""), pip("# -i ${A}\n  # -i https:\\\n//b.io/a")),
         ("requirements.txt", pip("-i https://${A}@b.io/a"), pip("--index-url https://${A}@b.io/a # ${B}")),
     ] {

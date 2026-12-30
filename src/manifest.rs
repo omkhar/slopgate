@@ -349,7 +349,7 @@ pub(crate) fn pins(name: &str, lines: &[String]) -> Vec<Pin> {
     found
 }
 
-/// What a list of requirements does not write out: an address that a backslash splits, or a variable.
+/// What a list of requirements does not write out: an address that a backslash splits, or an option or an address in a variable.
 fn in_parts(lines: &[String], found: &mut BTreeSet<String>) {
     // The lines of one command, with the backslashes in it. A comment has a blank before it.
     let mut joined = " ".to_owned();
@@ -363,7 +363,14 @@ fn in_parts(lines: &[String], found: &mut BTreeSet<String>) {
             let bare = word.replace(['"', '\'', '\\'], "");
             let scheme = bare.split("://").next().unwrap_or_default();
             let is_split = scheme.len() < bare.len() && (word.contains('\\') || before.ends_with('\\'));
-            if is_split || scheme.contains("${") {
+            // A variable can also be a version, a part of a marker, a hash or the name of another list.
+            let is_held = scheme.split_once("${").is_some_and(|(head, _)| {
+                let option = if head.starts_with('-') { head } else { before };
+                let is_plain = ["-r", "-c", "--r", "--c", "--h"].iter().any(|name| option.starts_with(name));
+                let is_whole = head.is_empty() && (before.is_empty() || before.ends_with(['@', '\\']));
+                (option.starts_with('-') && !is_plain) || head.contains('@') || is_whole
+            });
+            if is_split || is_held {
                 found.insert(format!("pip:not written out {}", origin(&bare)));
             }
             before = word;
@@ -377,14 +384,11 @@ pub(crate) fn more(name: &str, lines: &[String]) -> BTreeSet<String> {
     let base = name.rsplit('/').next().unwrap_or(name);
     // Another revision is no other package.
     let address = |line: &String| {
-        ADDRESS.captures(line).map(|found| {
-            let address = &found[1];
-            let end = REVISION
-                .find(address)
-                .map_or(address.len(), |found| found.as_str().find('@').unwrap_or(0) + found.start());
-            let (address, revision) = address.split_at(end);
-            format!("pip:{address}{}", climbing(revision).replacen('#', " #", 1))
-        })
+        let found = ADDRESS.captures(line)?;
+        let address = &found[1];
+        let end = REVISION.find(address).map_or(address.len(), |hit| hit.as_str().find('@').unwrap_or(0) + hit.start());
+        let (address, revision) = address.split_at(end);
+        Some(format!("pip:{address}{}", climbing(revision).replacen('#', " #", 1)))
     };
     match base {
         "go.mod" => [required, replaced].into_iter().flat_map(|read| go_mod(lines, go_words, read)).collect(),
