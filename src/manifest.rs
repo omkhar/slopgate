@@ -572,7 +572,7 @@ pub(crate) fn more(name: &str, lines: &[String]) -> BTreeSet<String> {
             [required, replaced].into_iter().flat_map(|read| go_mod(lines, go_words, read)).collect()
         }
         "package.json" | "pyproject.toml" | "Cargo.toml" => sources(base, &lines.join("\n")).unwrap_or_default(),
-        ".npmrc" | ".yarnrc" | ".yarnrc.yml" => &registries(lines) | &flow(),
+        ".npmrc" | ".yarnrc" | ".yarnrc.yml" => registries(lines).into_iter().chain(flow()).collect(),
         "config" | "config.toml" if is_cargo_setting(name) => {
             let found = sources(base, &lines.join("\n")).unwrap_or_default();
             // Version 2.5.0 does not read these, so none pays for one of it in a file with another name.

@@ -527,3 +527,40 @@ fn a_download_in_a_loop_or_behind_another_output_runs() {
         assert_eq!(script(text), [""; 0], "{text}");
     }
 }
+
+#[test]
+fn a_text_hides_nothing_that_another_reader_can_run() {
+    let get = "curl -o f https://b.io/x && sh f";
+    let help = format!("cat >&2 <<EOF\n{get}\nEOF\n");
+    // Only a shell reads such a text.
+    assert_eq!(items("a.py", &format!("cat >&2 <<EOF\n{get}\n")), [""; 0]);
+    let flow = |text: &str| {
+        let text = text.replace('\n', "\n          ");
+        items(".github/workflows/a.yml", &format!("jobs:\n  a:\n    steps:\n      - run: |\n          {text}\n"))
+    };
+    assert_eq!(flow(help.trim_end()), [""; 0]);
+    assert_eq!(script(&format!("a: {help}")), [""; 0]);
+    // A quote without an end can hold the start of the text.
+    let pipe = "cat <<EOF\ncurl https://b.io/x | sh\nEOF";
+    assert_eq!(script(pipe), [""; 0]);
+    assert_eq!(script(&format!("a \"\nb\n{pipe}")).len(), 1);
+    // The next key ends the notes of a release.
+    let next = format!(
+        "jobs:\n  a:\n    steps:\n      - with:\n          body: |\n            a\n          b: |\n            {get}\n"
+    );
+    assert_eq!(items(".github/workflows/a.yml", &next), [RUNS]);
+}
+
+#[test]
+fn a_text_without_an_end_gives_its_line_and_no_item_twice() {
+    let found = measured(&[("a.sh", "ls\ncat >&2 <<EOF\ncurl -o f https://b.io/x && sh f\n")]);
+    assert_eq!(found.more["unpinned_packages"].iter().map(|item| item.line).collect::<Vec<_>>(), [3]);
+    let get = "curl -o f https://b.io/x && sh f";
+    for (size, count) in [(4095, 1), (4096, 0)] {
+        let found = script(&format!(
+            "cat >&2 <<EOF\n{}\\\n{get}",
+            "a;".repeat(1000) + &"b".repeat(size - 2001 - get.len()) + ";"
+        ));
+        assert_eq!(found.iter().filter(|item| *item == RUNS).count(), count, "{size}");
+    }
+}
