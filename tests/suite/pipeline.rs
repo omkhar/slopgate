@@ -1,6 +1,12 @@
-use slopgate::{Tools, gate::one_line, measure};
+use std::collections::BTreeSet;
 
-use crate::common::{Files, NO_BASE, Repo, code, keys, path_text, stderr, stdout};
+use slopgate::{
+    Tools,
+    gate::{compare, one_line},
+    measure,
+};
+
+use crate::common::{Files, GATE_ACTION, NO_BASE, Repo, code, failing, keys, measured, path_text, stderr, stdout};
 use crate::gate::APP;
 
 const TODO: &str = "# TODO: handle errors\n";
@@ -72,6 +78,13 @@ fn trailers() {
         ("Slopgate-Allow: dependencies, todo_markers, see the issue", 0, false),
         ("Slopgate-Allow: dependencies , todo_markers for the port", 1, false),
         ("Slopgate-Allow: , todo_markers for the port", 0, false),
+        ("Slopgate-Allow: todo_markers \u{200b}", 1, true),
+        ("Slopgate-Allow: todo_markers \u{200b} \u{2060}\u{fe0f} \u{3164} \u{2800}\u{ad}", 1, true),
+        ("Slopgate-Allow: todo_markers \u{200b} \u{feff}see the issue", 0, false),
+        ("Slopgate-Allow: todo_markers \u{8bf7}\u{53c2}\u{9605}", 0, false),
+        ("Slopgate-Allow: todo_markers \u{1f44d}\u{fe0f}", 0, false),
+        ("Slopgate-Allow: todo_markers #7", 0, false),
+        ("Slopgate-Allow: todo_markers ...", 0, false),
     ];
     for (trailer, expected, without_reason) in cases {
         let repo = base();
@@ -475,6 +488,107 @@ fn a_comparison_does_not_read_the_settings_of_submodules() {
     repo.commit(&[("README.md", "x\n")], "allow\n\nSlopgate-Allow: suppressions the name is given");
     let out = repo.ci(&base, "pull_request");
     assert!(code(&out) == 0 && stdout(&out).contains("allowed by trailer"), "{}", stdout(&out));
+}
+
+#[test]
+fn the_version_of_the_gate_goes_only_up_and_is_the_one_that_runs() {
+    let own = env!("CARGO_PKG_VERSION");
+    let (old, new) = ("a".repeat(40), "d".repeat(40));
+    let folder = |commit: &str| format!("/w/_actions/omkhar/slopgate/{commit}");
+    let pin = |commit: &str, version: &str| {
+        format!("runs:\n  using: composite\n  steps:\n    - uses: omkhar/slopgate@{commit} # {version}\n")
+    };
+    let gate = |before: &str, commit: &str, version: &str, folder: &str| {
+        let repo = Repo::new(&[(GATE_ACTION, &pin(&old, before)), ("a.yml", "x\n")]);
+        repo.commit(&[(GATE_ACTION, &pin(commit, version))], "bump");
+        let env = [("SLOPGATE_BASE", &*repo.base_sha), ("GITHUB_ACTION_PATH", folder)];
+        let out = repo.run(&["ci"], &env);
+        (code(&out), stdout(&out))
+    };
+    for (before, version) in
+        [("v2.10.0", "v2.9.9"), ("v3.0.0", "v2.9.9"), ("2.4.1", "v2.4.0"), ("v2.4.0", "v2.x"), ("v3", "v2")]
+    {
+        for commit in [&old, &new] {
+            let (code, text) = gate(before, commit, version, "");
+            assert!(
+                code == 1 && text.contains("the version of the gate goes down or is not known"),
+                "{version}: {text}"
+            );
+        }
+    }
+    for (before, version) in [("v2.9.9", "v2.10.0"), ("v2.4.0", "v3"), ("v2", "v2.4.0"), ("v2", "v2")] {
+        assert_eq!(gate(before, &new, version, "").0, 0, "{before} {version}");
+    }
+    // The gate that runs knows its own version, and not that of another commit.
+    let major = format!("v{}", own.split('.').next().expect("a number"));
+    for (version, commit, expected) in [
+        (&*format!("v{own}"), &new, 0),
+        (&major, &new, 0),
+        ("v99.0.0", &new, 1),
+        ("v2.40.0", &new, 1),
+        ("v99.0.0", &old, 0),
+    ] {
+        for end in ["", "/"] {
+            assert_eq!(gate("v1.0.0", &new, version, &(folder(commit) + end)).0, expected, "{version}");
+        }
+    }
+    // A comment that was false before asks nothing, and one that gets false at the same commit does.
+    let own = format!("v{own}");
+    for (before, version, expected) in [
+        ("v99.0.0", "v99.0.0", 0),
+        ("v99.0.0", &*own, 0),
+        (&*own, "v99.0.0", 1),
+        (&*own, "v0.1.0", 1),
+        (&*own, &*own, 0),
+    ] {
+        assert_eq!(gate(before, &old, version, &folder(&old)).0, expected, "{before} {version}");
+    }
+    // A false comment in the base still names an old version, so another use cannot move beside it.
+    let use_of = |commit: &str| format!("jobs:\n  a:\n    steps:\n      - uses: omkhar/slopgate@{commit} # v2.5.0\n");
+    let name = ".github/workflows/o.yml";
+    for running in [&old, &new] {
+        let repo = Repo::new(&[(GATE_ACTION, &pin(&old, &own)), (name, &use_of(&old))]);
+        repo.commit(&[(name, &use_of(&new))], "move");
+        let env = [("SLOPGATE_BASE", &*repo.base_sha), ("GITHUB_ACTION_PATH", &folder(running))];
+        let out = repo.run(&["ci"], &env);
+        assert!(code(&out) == 1 && stdout(&out).contains("its version is not new"), "{}", stdout(&out));
+    }
+    // One of two uses cannot go down beside the other.
+    let two = |version: &str| {
+        let line = |version: &str| format!("  - uses: omkhar/slopgate@{old} # {version}\n");
+        measured(&[("b/action.yml", &format!("steps:\n{}{}", line("v2.4.0"), line(version)))])
+    };
+    assert_eq!(failing(&two("v2.4.0"), &two("v2.1.0")), ["dependencies"]);
+    assert_eq!(failing(&two("v2.4.0"), &two("v2.5.0")), [""; 0]);
+    assert_eq!(failing(&two("v2.5.0"), &two("v2.4.0")), ["dependencies"]);
+    // Each file is compared with itself, and another action may go back.
+    let other = |version: &str| pin(&old, version).replace("omkhar/slopgate", "b/a");
+    let side = |one: &str, two: &str, three: &str| {
+        let files = [(GATE_ACTION, pin(&old, one)), ("b/action.yml", pin(&old, two)), ("c/action.yml", other(three))];
+        measured(&files.each_ref().map(|(name, text)| (*name, text.as_str())))
+    };
+    assert_eq!(failing(&side("v2.4.0", "v2.0.0", "v2"), &side("v2.4.0", "v2.1.0", "v1")), [""; 0]);
+    assert_eq!(failing(&side("v2.4.0", "v2.1.0", "v2"), &side("v2.4.0", "v2.0.0", "v2")), ["dependencies"]);
+    // The first use of the gate in the file stands for all.
+    let steps = |version: &str| {
+        let gate = format!("  - uses: omkhar/slopgate@{old} # {version}\n");
+        measured(&[("b/action.yml", &format!("steps:\n  - uses: b/a@{old} # v1\n{gate}{gate}"))])
+    };
+    let found = compare(&steps("v2.4.0"), &steps("v2.1.0"), &BTreeSet::new(), &["dependencies"]).new;
+    assert_eq!(found.iter().map(|(_, item)| item.line).collect::<Vec<_>>(), [3]);
+}
+
+#[test]
+fn the_base_holds_a_pointer_of_git_lfs_as_the_checkout_does() {
+    let pointer = format!("version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize 9\n", "a".repeat(64));
+    let repo = Repo::new(&[("run.sh", &pointer)]);
+    // A stand-in for the filter of Git LFS, under another name because a real one can be installed. It gets the text unless the variable is set.
+    let filter = r#"test "$GIT_LFS_SKIP_SMUDGE" = 1 && exec cat; cat >/dev/null; echo echo"#;
+    repo.git(&["config", "filter.stub.smudge", &repo.script("smudge", filter).display().to_string()]);
+    repo.write(".git/info/attributes", "*.sh filter=stub\n");
+    repo.commit(&[("README.md", "x\n")], "docs");
+    let out = repo.ci(&repo.base_sha, "pull_request");
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
 }
 
 #[test]

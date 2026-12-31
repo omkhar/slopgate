@@ -47,13 +47,10 @@ pub(crate) fn find(file: &Tracked) -> Vec<Item> {
     }
 
     let code: Vec<Row> = all.into_iter().filter(|row| !comment(row)).collect();
-    for (at, row) in code.iter().enumerate() {
+    for (at, row) in code.iter().enumerate().filter(|(_, row)| BRANCH.is_match(row.text)) {
         let rest = &code[at..];
         let after = |number: usize| rest.get(number).map_or(("", 0), |row| (row.text, row.indent));
         let (body, inner) = after(1);
-        if !BRANCH.is_match(row.text) {
-            continue;
-        }
         let closed = usize::from(after(2).0 == "}");
         let (next, column) = after(2 + closed);
         let same = inner > row.indent && JUMP.is_match(body) && next == body && column == row.indent;

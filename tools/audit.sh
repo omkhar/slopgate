@@ -6,6 +6,9 @@ set -euo pipefail
 slopgate=$1
 oldest=21dc7da1c57fd2922facfeaee9fcd43b283985e3 # v2.0.0
 oldest_for_action=3b0ce5850a0d1a925780f784312ff0b10a225633 # v2.1.0, the first version that guards the action
+# A release that is two weeks old is the oldest from then on: Dependabot waits five days, and the rest is for a person.
+due="$(git for-each-ref --merged=HEAD --sort=-version:refname --format='%(creatordate:unix) %(refname)' 'refs/tags/v*' |
+  awk -v latest="$(date --date='14 days ago' +%s)" '$1 <= latest && !found && $2 ~ /\/v[0-9.]+$/ { print $2; found = 1 }')"
 work="$(mktemp -d)"
 trap 'rm -rf "${work}"' EXIT
 
@@ -47,10 +50,12 @@ released() { # released FILE: its version of actions/checkout is the release tha
     commit="$(api "repos/actions/checkout/commits/tags/${version}" --jq .sha)" && [[ "${commit}" == "${pin}" ]]
 }
 
-supported() { # supported OLDEST FILE: its version of slopgate is supported, OLDEST or later
+supported() { # supported OLDEST FILE: its version of slopgate is supported, OLDEST or later, and not before the release that is due
   local pin
   pin="$(sed -nE 's/^.* omkhar\/slopgate@([0-9a-f]{40}).*$/\1/p' "$2")"
-  git merge-base --is-ancestor "$1" "${pin}" 2>/dev/null && git merge-base --is-ancestor "${pin}" HEAD 2>/dev/null
+  git merge-base --is-ancestor "$1" "${pin}" 2>/dev/null &&
+    git merge-base --is-ancestor "${due:-$1}" "${pin}" 2>/dev/null &&
+    git merge-base --is-ancestor "${pin}" HEAD 2>/dev/null
 }
 
 intact() {

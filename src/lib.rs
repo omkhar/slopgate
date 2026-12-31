@@ -36,6 +36,7 @@ mod more;
 mod piece;
 mod quotes;
 mod unpinned;
+mod words;
 
 use budget::{Budget, KEPT, WORK};
 
@@ -114,6 +115,8 @@ re!(
 // Lines that carry no logic of their own: comments, imports, lone strings and lone brackets.
 re!(NOT_LOGIC, r#"^(#|//|/\*|\*|import\b|from\b|package\b|use\b|"[^"]*",?$|'[^']*',?$|[^A-Za-z0-9]*$)"#);
 re!(WORD, r"[A-Za-z_]\w*");
+// Only hashes and dates.
+re!(STAMP, r"^(?:%(?:[HhTtPp]|[ac][dtiIs])|[ .,:_-])*$");
 re!(
     LINT_FILE,
     r"^\.?(shellcheckrc|golangci\.(ya?ml|toml|json)|ruff\.toml|flake8|pylintrc|mypy\.ini|pyrightconfig\.json|bandit(\.ya?ml)?|eslintrc(\.[a-z]+)?|eslintignore|eslint\.config\.[cm]?[jt]s|biome\.jsonc?|zizmor\.ya?ml|semgrepignore|gitleaksignore|gitleaks\.toml|trivyignore|hadolint\.ya?ml|yamllint(\.ya?ml)?|markdownlint(\.[a-z0-9-]+)?|markdownlintignore|clippy\.toml|staticcheck\.conf|actionlint\.ya?ml|codespellrc|stylelintrc(\.[a-z]+)?|osv-scanner\.toml)$"
@@ -136,10 +139,32 @@ const CHECKOUT: &str = "the whole checkout";
 /// The gate can hold its pins in this composite action, so each file in it belongs to the gate.
 const GATE_ACTION: &str = ".github/actions/slopgate/";
 
+/// The folder of a file, or nothing at the root.
+/// Whether an archive holds another text in place of a `$Format:...$`. In a script, a hash or a date is no command.
+fn is_rewritten(bytes: &[u8], runs: bool) -> bool {
+    let text = String::from_utf8_lossy(bytes);
+    let mut formats = text.split("$Format:").skip(1);
+    formats.any(|rest| runs || rest.split_once('$').is_none_or(|(format, _)| !STAMP.is_match(format)))
+}
+
+fn folder(name: &str) -> &str {
+    name.rsplit_once('/').map_or("", |(folder, _)| folder)
+}
+
+/// Whether GitHub can run the file as a workflow or as a part of an action.
+fn can_run(name: &str) -> bool {
+    name.starts_with(".github/workflows/") || name.starts_with(".github/actions/")
+}
+
 fn hash(of: impl Hash) -> u64 {
     let mut hasher = DefaultHasher::new();
     of.hash(&mut hasher);
     hasher.finish()
+}
+
+/// The same for an item that stands for a whole line or file. Nobody finds two of them that share both numbers.
+fn digest(of: impl Hash + Copy) -> String {
+    format!("{:016x}{:016x}", hash(of), hash((of, 1)))
 }
 
 /// A control character in the text could forge a workflow command in the log, so each one becomes a space.
@@ -169,9 +194,20 @@ impl Item {
         Self { key, shown: None, file: file.to_owned(), line, is_old: true }
     }
 
+    /// The same item in a report, with another text in its key.
+    fn keyed(self, text: &str) -> Self {
+        Self { key: Self::at(&self.file, 0, text).key, shown: Some(self.key), ..self }
+    }
+
     /// The item of a file that should be read and is not.
     fn unread(file: &str) -> Self {
         Self::at(file, 0, "cannot be read")
+    }
+
+    /// The same item with the mark of one that version 2.5.0 does not find, so that it pays for none of that version.
+    fn newer(self) -> Self {
+        let shown = self.text().to_owned();
+        Self { key: self.key + "\n", shown: Some(shown), is_old: false, ..self }
     }
 
     /// The key and where the name of its file ends in it, so that no name of another file makes the same item.
@@ -199,6 +235,8 @@ pub struct Measured {
     plain: BTreeMap<&'static str, Vec<Item>>,
     /// The actions, each with its commit or tag. One of them is an item only beside the pins of the base.
     pins: Vec<manifest::Pin>,
+    /// The folder of the version of slopgate that runs, if a runner says it.
+    folder: String,
     /// Whether the budget ended the search, so that `pins` can lack some.
     is_cut: bool,
     /// The copies in the tests behind the additions to `duplicate_lines`.
@@ -223,11 +261,7 @@ impl Measured {
     /// The items of both lists of one metric. One that a report would show in the same way in both is here once.
     #[must_use]
     pub fn all(&self, metric: &str) -> Vec<&Item> {
-        let floor = self.of(metric);
-        let shown: BTreeSet<(&str, usize)> = floor.iter().map(|item| (item.text(), item.line)).collect();
-        let more = self.more.get(metric).into_iter().flatten();
-        let more = more.filter(|item| !shown.contains(&(item.text(), item.line)));
-        let mut all: Vec<&Item> = floor.iter().chain(more).collect();
+        let mut all = both(self.of(metric).iter().collect(), self.more.get(metric).into_iter().flatten());
         all.sort_by_key(|item| (item.text(), item.line));
         all
     }
@@ -235,7 +269,6 @@ impl Measured {
     /// Give the additions of each renamed file its new name, so that they are compared with those of that file. A link
     /// that moves to another folder points at another file, so it stays.
     pub fn follow(&mut self, renames: &HashMap<String, String>) {
-        let folder = |name: &str| name.rsplit_once('/').map_or("", |(folder, _)| folder).to_owned();
         // The checkout as a whole is no file, also when a file has this name.
         let whole = Item::at(CHECKOUT, 0, TOO_MUCH).key;
         for item in self.more.values_mut().flatten().filter(|item| !item.key.starts_with(&whole)) {
@@ -261,6 +294,13 @@ impl Measured {
     }
 }
 
+/// The items of both lists, without those of `more` that a report would show in the same way as one of the floor.
+fn both<'a>(mut floor: Vec<&'a Item>, more: impl IntoIterator<Item = &'a Item>) -> Vec<&'a Item> {
+    let shown: BTreeSet<(&str, usize)> = floor.iter().map(|item| (item.text(), item.line)).collect();
+    floor.extend(more.into_iter().filter(|item| !shown.contains(&(item.text(), item.line))));
+    floor
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
     /// The committed text of a file that git changes on checkout. The checked-out text is listed too.
@@ -268,7 +308,7 @@ pub(crate) enum Kind {
     Test,
     Code,
     Config,
-    /// A test of an unknown type in `.github/`. Version 2.1.0 does not read it, so it is no part of the floor.
+    /// A `go.work`, or a test of an unknown type in `.github/`. Version 2.1.0 does not read it, so it is no part of the floor.
     Late,
 }
 
@@ -292,6 +332,12 @@ impl Tracked {
 /// The bytes of the lines, with one for each end.
 fn size_of(lines: &[String]) -> usize {
     lines.iter().map(|line| line.len() + 1).sum()
+}
+
+/// The lines, where each character of `ends` ends one too. Nothing when no line has one.
+fn split_at(lines: &[String], ends: impl Fn(char) -> bool + Copy) -> Option<Vec<String>> {
+    let split = || lines.iter().flat_map(|line| line.split(ends)).map(str::to_owned).collect();
+    lines.iter().any(|line| line.contains(ends)).then(split)
 }
 
 struct Logic<'a> {
@@ -320,7 +366,8 @@ pub(crate) fn git(dir: &Path, args: &[&str]) -> Result<String> {
 }
 
 fn git_bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    let out = Command::new("git").arg("-C").arg(dir).args(args).output()?;
+    // Without the variable the base could hold a file that the checkout of the runner has as a pointer of Git LFS.
+    let out = Command::new("git").arg("-C").arg(dir).args(args).env("GIT_LFS_SKIP_SMUDGE", "1").output()?;
     if !out.status.success() {
         return Err(format!("git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()).into());
     }
@@ -361,9 +408,10 @@ fn tracked(root: &Path, budget: &Budget) -> Result<(Vec<Tracked>, Vec<String>, U
             continue;
         }
         let mut suffix = suffix_of(name);
-        let test = !github && TEST.is_match(name);
+        let named = TEST.is_match(name);
+        let test = named && !github;
         let known = test || SOURCE.contains(&suffix.as_str()) || CONFIG.contains(&suffix.as_str());
-        if !known && !(github && TEST.is_match(name)) {
+        if !known && !named && !manifest::is_late(name) {
             continue;
         }
         if link {
@@ -389,8 +437,17 @@ fn tracked(root: &Path, budget: &Budget) -> Result<(Vec<Tracked>, Vec<String>, U
         }
         let has = |attribute: &str| converted.contains(&(name.to_owned(), attribute.to_owned()));
         // A runner can load an action from the archive, where git replaces each `$Format:...$` by text that is not read.
-        if has("export-subst") && manifest::is_manifest(name) && bytes.windows(8).any(|text| text == b"$Format:") {
+        let runs = github || manifest::is_manifest(name);
+        let shell = matches!(suffix.as_str(), ".sh" | ".bash");
+        if has("export-subst") && (runs || shell) && is_rewritten(&bytes, runs) {
             silent.push((name.to_owned(), "archived"));
+        }
+        // Git LFS holds the text elsewhere. It reads a pointer with any blanks before it.
+        let start = String::from_utf8_lossy(&bytes[..bytes.len().min(1024)]);
+        if (runs || manifest::is_late(name) || SOURCE.contains(&suffix.as_str()))
+            && start.trim_start().starts_with("version http")
+        {
+            silent.push((name.to_owned(), "pointer"));
         }
         // GitHub runs the committed text and a checkout holds the other, so both are read.
         if has("working-tree-encoding") || has("ident") {
@@ -515,12 +572,11 @@ fn copies<'a, K: Hash + Eq>(
     }
     let mut duplicated = BTreeSet::new();
     for places in seen.values() {
-        let several_files = places.iter().any(|(file, _)| *file != places[0].0);
-        let first = places.iter().map(|(_, start)| *start).min().unwrap_or_default();
-        let last = places.iter().map(|(_, start)| *start).max().unwrap_or_default();
+        // They are in the order of the files and of the lines.
+        let (first, last) = (places[0], places[places.len() - 1]);
         for &(file, start) in places {
             // The same block in two files counts; in one file only when the copies do not overlap.
-            if several_files || start - first >= WINDOW || last - start >= WINDOW {
+            if first.0 != last.0 || start - first.1 >= WINDOW || last.1 - start >= WINDOW {
                 duplicated.extend((0..WINDOW).map(|offset| (file, start + offset)));
             }
         }
@@ -560,23 +616,23 @@ pub fn measure_within(root: &Path, tools: &Tools, work: usize, kept: usize) -> R
 
     for file in files.iter().filter(|file| file.kind != Kind::Late) {
         // YAML ends a line at a lone carriage return too.
-        let lines: Vec<String> = file.lines.iter().flat_map(|line| line.split('\r')).map(str::to_owned).collect();
+        let split = split_at(&file.lines, |c| c == '\r');
         if file.kind != Kind::Test {
             // Go reads a lone carriage return as a blank and YAML reads it as a line end, so both readings count.
-            let whole = manifest::dependencies(&file.name, &file.lines);
-            for dep in manifest::dependencies(&file.name, &lines).into_iter().chain(whole) {
+            let readings = [Some(&file.lines), split.as_ref()].into_iter().flatten();
+            for dep in readings.flat_map(|lines| manifest::dependencies(&file.name, lines)) {
                 // An action is one dependency however many workflows use it.
                 // A package counts once for each manifest that names it.
                 let key = if dep.starts_with("action:") { dep } else { format!("{}: {dep}", file.name) };
                 deps.entry(key).or_insert(&file.name);
             }
         }
-        for number in lint_config(&file.name, &lines, false) {
+        let lines = split.as_ref().unwrap_or(&file.lines);
+        for number in lint_config(&file.name, lines, false) {
             add("lint_config", Item::at(&file.name, number + 1, lines[number].trim()));
         }
-        let gate_place = file.name.starts_with(".github/workflows/") || file.name.starts_with(".github/actions/");
         let named = || file.lines.iter().any(|line| line.contains("slopgate"));
-        if file.name.starts_with(GATE_ACTION) || (gate_place && named()) {
+        if file.name.starts_with(GATE_ACTION) || (can_run(&file.name) && named()) {
             let shape = hash(workflow_shape(&file.lines));
             add("gate_workflow", Item::at(&file.name, 0, &format!("workflow {shape:016x}")));
         }
@@ -606,10 +662,8 @@ pub fn measure_within(root: &Path, tools: &Tools, work: usize, kept: usize) -> R
         logic.push((&file.name, rows));
         for (number, line) in file.lines.iter().enumerate() {
             // A framework registers a decorated definition, so no caller is in the repository.
-            let decorated = number > 0 && {
-                let before = file.lines[number - 1].trim_start();
-                before.starts_with('@') || before.starts_with("#[")
-            };
+            let before = number.checked_sub(1).map_or("", |before| file.lines[before].trim_start());
+            let decorated = before.starts_with('@') || before.starts_with("#[");
             if let Some(found) = DEFINITION.captures(line)
                 && !decorated
                 && let Some(symbol) = found.get(1).or(found.get(2))
@@ -661,14 +715,10 @@ pub fn measure_within(root: &Path, tools: &Tools, work: usize, kept: usize) -> R
     drop((logic, uses));
     let entries = git(root, &["ls-files", "-s", "-z"])?;
     let blobs = entries.split_terminator('\0').filter_map(|entry| entry.split_once('\t'));
-    let mut blobs: BTreeMap<&str, &str> = blobs.map(|(blob, name)| (name, blob)).collect();
-    for (name, blob) in &mut blobs {
-        // Another commit of a submodule is like another version of a package, unless GitHub runs what is in it.
-        // Its address is in `.gitmodules`, of which each edit counts.
-        if blob.starts_with("160000") && !name.starts_with(GITHUB) {
-            *blob = "160000";
-        }
-    }
+    // Another commit of a submodule is like another version of a package, unless GitHub runs what is in it.
+    // Its address is in `.gitmodules`, of which each edit counts.
+    let is_version = |blob: &str, name: &str| blob.starts_with("160000") && !name.starts_with(GITHUB);
+    let blobs = blobs.map(|(blob, name)| (name, if is_version(blob, name) { "160000" } else { blob })).collect();
     more::find(&mut files, &silent, &blobs, budget, &mut measured);
 
     measured.items.values_mut().for_each(|found| found.sort());

@@ -9,9 +9,9 @@ use crate::{
     CHECKOUT, GATE_ACTION, GITHUB, Item, Kind, LATER, Measured, SECURITY_SUPPRESSION, SKIP, SOURCE, SUPPRESSION, TODO,
     TOO_MUCH, Tracked,
     budget::Budget,
-    copies, hash, hollow, idle, is_code, lint_config, manifest,
+    can_run, copies, digest, hash, hollow, idle, is_code, lint_config, manifest,
     piece::{LIMIT, cost},
-    printable, unpinned, workflow_shape,
+    printable, split_at, unpinned, workflow_shape,
 };
 
 /// What ends a line for YAML or for pip, besides the ends that `lines` knows.
@@ -39,6 +39,8 @@ const MODULES: &str = ".gitmodules";
 pattern!(PLAIN_KEY, r#"^["']?[\w-]+["']?\s*:(?:\s|$)"#);
 pattern!(JOBS, r#"^["']?jobs["']?\s*:"#);
 pattern!(IN_ONE_LINE, r#"^(?:[{?*&!]|["']?[\w-]+["']?\s*:\s*(?:[&!]\S*\s+)*\{\s*[^}\s])"#);
+// A job that stands elsewhere, or in brackets that go on in the next line.
+pattern!(ELSEWHERE, r"^[^#]*:\s+(?:[&!]\S*\s+)*(?:\*|\{\s*$)");
 pattern!(JOB_NAME, r#"^["']?name["']?\s*:(.*)$"#);
 // The container of a job, or the image of it or of a service. A bracket after the key opens a list of other keys.
 pattern!(
@@ -46,7 +48,10 @@ pattern!(
     r#"(?:^["']?container|(?:^|[{,]\s*)["']?(image))["']?\s*:\s*(?:[&!]\S*\s+)*((?:\$\{\{[^{}]*\}\}|[^\s{},])*)"#
 );
 // The key of an image, or one that can be it, in a form that `IMAGE` does not read.
-pattern!(ODD_IMAGE, r#"(?:^|[{,]\s*)(?:\?(?:\s|$)|\*\S+\s*:|(?:[&!]\S*\s+)+["']?image["']?\s*:)"#);
+pattern!(
+    ODD_IMAGE,
+    r#"(?:^|[{,]\s*)(?:\?(?:\s|$)|\*\S+\s*:|(?:[&!]\S*\s+)+["']?image["']?\s*:|["']?image["']?\s*:\s*(?:[&!]\S*\s*)+$)"#
+);
 // The tag and the digest of an image that is a text in an expression, or that ends in one.
 pattern!(REVISION, r#"(["'](?:[\w.-]+(?::\d+)?/)?[\w./-]+|\}\}[\w./-]*)(?::[\w.-]+)?(?:@\w+:\w+)?(["']|$)"#);
 /// No honest line names so many images.
@@ -178,12 +183,10 @@ fn images_in(key: &str) -> Option<Vec<String>> {
             continue;
         }
         // Without the digest and the tag, as for an image that a step uses.
-        let name = image.strip_prefix("docker://").unwrap_or(image).split('@').next().unwrap_or_default();
-        let tag = name.rfind('/').unwrap_or(0);
-        let end = name[tag..].find(':').map_or(name.len(), |at| tag + at);
-        found.push(format!("action:docker://{} of a job", &name[..end]));
+        let name = manifest::untagged(image.strip_prefix("docker://").unwrap_or(image));
+        found.push(format!("action:docker://{name} of a job"));
         // A cut in an expression leaves out an image that it can name. No older item has a quote there and no blank.
-        if name[..end].matches("${{").count() > name[..end].matches("}}").count() {
+        if name.matches("${{").count() > name.matches("}}").count() {
             let image = REVISION.replace_all(image, "$1$2").replace(|c: char| c.is_whitespace() || c.is_control(), "");
             found.push(format!("action:\"docker://{image}\""));
         }
@@ -224,13 +227,17 @@ fn jobs(text: &[String]) -> Option<Vec<Job>> {
                 return None;
             }
             inside |= here;
+            if here && ELSEWHERE.is_match(&key) {
+                // Without a name it can have each.
+                jobs.push(Job { line: number, ..Job::default() });
+            }
         } else if inside && column <= *first.get_or_insert(column) {
             if IN_ONE_LINE.is_match(&key) {
                 return None;
             }
             (keys, strategy, named, runs) = (usize::MAX, false, false, false);
             let id = key.split(':').next().unwrap_or_default().trim_matches(['"', '\'', ' ']).to_owned();
-            jobs.push(Job { id, line: number, unsure: goes_on, ..Job::default() });
+            jobs.push(Job { id, line: number, unsure: goes_on || ELSEWHERE.is_match(&key), ..Job::default() });
         } else if inside && column <= keys && !key.starts_with('-') {
             if key.starts_with(['?', '*', '&', '!']) {
                 return None;
@@ -290,9 +297,17 @@ fn open_job_names(text: &[String]) -> Option<Vec<(usize, String)>> {
     if let Some(job) = jobs.iter().find(|job| job.unsure) {
         found.push((job.line + 1, format!("nobody can say where the keys of a job are {:016x}", whole())));
     }
+    let mut quoted = false;
     for job in &jobs {
         let (number, name) = job.name.as_ref().map_or((&job.line, &job.id), |(number, name)| (number, name));
-        if !could_be_gate(name) || !(open_matrix || !MATRIX_NAME.is_match(name)) {
+        // In single quotes a quote is written two times.
+        let open = could_be_gate(name);
+        if !open && !quoted && name.contains("''") && could_be_gate(&name.replace("''", "'")) {
+            // One item for the whole file, so that each edit of it is another one.
+            quoted = true;
+            found.push((number + 1, format!("a job can get the name of the gate: {name} {}", digest(text))));
+        }
+        if !open || !(open_matrix || !MATRIX_NAME.is_match(name)) {
             continue;
         }
         let needed: BTreeSet<u64> = job.needs.iter().filter_map(|job| of.get(job.as_str()).copied()).collect();
@@ -351,32 +366,29 @@ fn joined(lines: &[String], long: &mut Vec<(usize, u64)>) -> Vec<String> {
 
 /// The items of a file that belongs to the gate, or has a job that could take the name of its check.
 fn gate(file: &Tracked, lines: &[String], executable: bool, long: &mut Vec<(usize, u64)>) -> Vec<Item> {
-    let place = file.name.starts_with(".github/workflows/") || file.name.starts_with(".github/actions/");
-    let own = file.name.starts_with(GATE_ACTION);
-    if !own && !place {
+    if !can_run(&file.name) {
         return Vec::new();
     }
     let joined = joined(lines, long);
     // In a script the backslash joins nothing for YAML, so both readings count.
     let workflow = WORKFLOW.is_match(&file.name);
     let open = if workflow { open_job_names(&joined).zip(open_job_names(lines)) } else { Some(Default::default()) };
-    if !own
+    if !file.name.starts_with(GATE_ACTION)
         && !joined.iter().any(|line| unescaped(line).contains(GATE_NAME))
         && let Some((one, two)) = open
     {
         let found: BTreeSet<(usize, String)> = one.into_iter().chain(two).collect();
         let item = |(line, key): (usize, String)| {
             let shown = key.rsplit_once(' ').map_or(&key[..], |(shown, _)| shown);
-            let shown = Item::at(&file.name, line, shown).key;
-            Item { shown: Some(shown), ..Item::at(&file.name, line, &key) }
+            Item::at(&file.name, line, shown).keyed(&key)
         };
         return found.into_iter().map(item).collect();
     }
     // The key holds the shape itself, so two files share it only when they have the same shape.
     let text = GITHUB_READS.is_match(&file.name) && !file.lines.iter().any(|line| line.contains('\u{fffd}'));
     let shape = if text { workflow_shape(&file.lines) } else { format!("bytes {:016x}", file.raw) };
-    let shown = Item::at(&file.name, 0, &format!("workflow {:016x}", hash(&shape))).key;
-    let mut found = vec![Item { shown: Some(shown), ..Item::at(&file.name, 0, &format!("workflow {shape:?}")) }];
+    let item = Item::at(&file.name, 0, &format!("workflow {:016x}", hash(&shape)));
+    let mut found = vec![item.keyed(&format!("workflow {shape:?}"))];
     found.extend(file.marked.then(|| Item::at(&file.name, 0, "starts with a byte order mark")));
     found.extend(executable.then(|| Item::at(&file.name, 0, "is executable")));
     found
@@ -421,10 +433,21 @@ struct Deps<'a> {
     old: BTreeMap<String, &'a str>,
 }
 
-/// The dependencies that `file` declares in a way that version 2.1.0 does not read.
-fn dependencies(file: &Tracked, odd: Option<&[String]>) -> Vec<String> {
-    let found = std::iter::once(&file.lines[..]).chain(odd).flat_map(|lines| manifest::more(&file.name, lines));
-    let known = odd.map(|lines| manifest::dependencies(&file.name, lines));
+/// The dependencies that `file` declares in a way that version 2.1.0 does not read. It is also read as one with each name in
+/// `roles`.
+fn dependencies(file: &Tracked, roles: Option<&BTreeSet<&str>>, odd: Option<&[String]>) -> Vec<String> {
+    let texts = || std::iter::once(&file.lines[..]).chain(odd);
+    // No item of such a file pays for one of an older version in a file with another name.
+    let is_new = manifest::is_late(&file.name);
+    let found = texts().flat_map(|lines| manifest::more(&file.name, lines));
+    let found = found.map(move |dep| if is_new { dep.trim_end_matches('\n').to_owned() + "\n" } else { dep });
+    // The floor has those of the text as it is.
+    let known = odd.into_iter().map(|lines| manifest::dependencies(&file.name, lines));
+    let roles = roles.into_iter().flatten().filter(|_| !manifest::is_list(&file.name));
+    let read = |(role, lines)| manifest::more(role, lines).into_iter().chain(manifest::dependencies(role, lines));
+    let named = roles.flat_map(|role| texts().map(move |lines| (*role, lines))).flat_map(read);
+    // No older version reads a file for what another one says of it.
+    let named = named.map(|dep| printable(dep.trim_end_matches('\n')) + " in a file that another one names\n");
     // `gate` compares a workflow without known jobs as a whole. It reads no images, so none of them changes what it finds.
     let jobs = WORKFLOW.is_match(&file.name).then(|| jobs(&file.lines)).flatten().unwrap_or_default();
     let whole = if jobs.is_empty() { 0 } else { hash(&file.lines) };
@@ -441,7 +464,12 @@ fn dependencies(file: &Tracked, odd: Option<&[String]>) -> Vec<String> {
     // starts with a quote.
     let images =
         images.chain(own).map(|image| if image.starts_with("action:\"") { image + "\n" } else { image + LATER });
-    found.chain(known.into_iter().flatten().map(|dep| printable(&dep))).chain(images).collect()
+    found.chain(known.flatten().map(|dep| printable(&dep))).chain(named).chain(images).collect()
+}
+
+/// Whether version 2.5.0 does not read this file at all.
+fn is_newly_read(name: &str) -> bool {
+    manifest::is_late(name) && !crate::TEST.is_match(name)
 }
 
 /// Whether copies in this file count. Samples that tests read look alike on purpose.
@@ -467,20 +495,22 @@ impl Found {
     /// what an edit adds.
     fn hide(&mut self, name: &str, why: &str, blobs: &BTreeMap<&str, &str>) -> Option<()> {
         let blob = blobs.get(name).copied().unwrap_or_default();
-        let odd = !blob.starts_with("100") || name == MODULES || why == "manifest";
+        let odd = !blob.starts_with("100") || name == MODULES || matches!(why, "manifest" | "pointer");
         let key = if is_code(name) && !odd {
             format!("{why} {blob}")
         } else {
             format!("{} {why} {}", printable(name), if odd { blob } else { "" })
         };
-        self.add("unmeasured_files", Item { key, ..Item { shown: Some(Item::unread(name).key), ..Item::unread(name) } })
+        let item = Item { key, ..Item { shown: Some(Item::unread(name).key), ..Item::unread(name) } };
+        let is_new = is_newly_read(name) || why == "pointer" || (why == "archived" && !manifest::is_manifest(name));
+        self.add("unmeasured_files", if is_new { item.newer() } else { item })
     }
 
     /// A line that no pattern reads. Another text in it is another item.
     fn too_long(&mut self, name: &str, number: usize, text: u64) -> Option<()> {
         let item = Item::at(name, number + 1, "a line too long to read");
-        let key = format!("{} {text:016x}", item.key);
-        self.add("unmeasured_files", Item { shown: Some(item.key), key, ..item })
+        let item = item.keyed(&format!("a line too long to read {text:016x}"));
+        self.add("unmeasured_files", if is_newly_read(name) { item.newer() } else { item })
     }
 
     /// What one file has: marks, settings, dependencies, the gate, packages and code that does nothing.
@@ -488,18 +518,17 @@ impl Found {
         &mut self,
         file: &'a Tracked,
         blob: &str,
+        roles: Option<&BTreeSet<&str>>,
         deps: &mut Deps<'a>,
         pins: &mut Vec<manifest::Pin>,
     ) -> Option<()> {
         let late = file.kind == Kind::Late;
-        let split = |ends: &[char]| -> Vec<String> {
-            file.lines.iter().flat_map(|line| line.split(ends)).map(str::to_owned).collect()
-        };
-        let odd = file.lines.iter().any(|line| line.contains(LINE_ENDS)).then(|| split(&LINE_ENDS));
+        let odd = split_at(&file.lines, |c| LINE_ENDS.contains(&c));
         self.budget.work(1500 * odd.as_ref().map_or(0, Vec::len))?;
-        let lines = if odd.is_some() { Cow::Owned(split(&['\r'])) } else { Cow::Borrowed(&file.lines[..]) };
-        if !late && file.kind != Kind::Test {
-            for dep in dependencies(file, odd.as_deref()) {
+        let split = split_at(&file.lines, |c| c == '\r');
+        let lines = split.as_ref().unwrap_or(&file.lines);
+        if file.kind != Kind::Test && (!late || manifest::is_late(&file.name)) {
+            for dep in dependencies(file, roles, odd.as_deref()) {
                 let (dep, end) = dep.split_at(dep.trim_end_matches('\n').len());
                 let name =
                     if dep.starts_with("action:") { String::new() } else { format!("{}: ", printable(&file.name)) };
@@ -511,17 +540,21 @@ impl Found {
                 }
                 deps.all.entry((key, name.len())).or_insert(&file.name);
             }
-            let new = manifest::pins(&file.name, &lines);
+            let new = manifest::pins(&file.name, lines);
             self.budget.keep(new.iter().map(|pin| 300 + 2 * (pin.action.len() + file.name.len())).sum())?;
             pins.extend(new);
         }
-        let known = if late { Vec::new() } else { lint_config(&file.name, &lines, false) };
+        // A mark in a `go.work` turns nothing off, and it would pay for one in code.
+        if is_newly_read(&file.name) {
+            return Some(());
+        }
+        let known = if late { Vec::new() } else { lint_config(&file.name, lines, false) };
         let known: BTreeSet<usize> = known.into_iter().collect();
-        for number in lint_config(&file.name, &lines, true).into_iter().filter(|number| !known.contains(number)) {
+        for number in lint_config(&file.name, lines, true).into_iter().filter(|number| !known.contains(number)) {
             self.add("lint_config", Item::at(&file.name, number + 1, lines[number].trim()))?;
         }
         let mut long = Vec::new();
-        for item in gate(file, &lines, blob.starts_with("100755"), &mut long) {
+        for item in gate(file, lines, blob.starts_with("100755"), &mut long) {
             self.add("gate_workflow", item)?;
         }
         for (number, line) in file.lines.iter().enumerate() {
@@ -529,8 +562,7 @@ impl Found {
             let item = |mark: Option<regex::Match>| {
                 let said = mark.map_or(&line[..], |found| &line[found.start()..]);
                 let said = said.split("*/").next().unwrap_or(said).split("-->").next().unwrap_or(said).trim();
-                let shown = Item::at(&file.name, 0, line.trim());
-                Item { shown: Some(shown.key), ..Item::at(&file.name, number + 1, said) }
+                Item::at(&file.name, number + 1, line.trim()).keyed(said)
             };
             let (security, other) = (SECURITY_SUPPRESSION.is_match(line), SUPPRESSION.is_match(line));
             if if security { late } else { MORE_SECURITY.is_match(line) } {
@@ -547,13 +579,8 @@ impl Found {
             }
         }
         for (line, package) in unpinned::find(file, &mut long) {
-            let mut item = Item::at(&file.name, line, &package.replace('\n', ""));
-            if package.contains('\n') {
-                item.shown = Some(item.key.clone());
-                item.key.push('\n');
-                item.is_old = false;
-            }
-            self.add("unpinned_packages", item)?;
+            let item = Item::at(&file.name, line, &package.replace('\n', ""));
+            self.add("unpinned_packages", if package.contains('\n') { item.newer() } else { item })?;
         }
         // The gate and the shell can join the same lines.
         long.sort_unstable();
@@ -576,9 +603,8 @@ impl Found {
         blobs: &BTreeMap<&str, &str>,
         measured: &mut Measured,
     ) -> Option<()> {
-        let code = measured.of("unmeasured_files").iter().filter(|item| is_code(&item.file));
-        let code: Vec<&str> = code.map(|item| item.file.as_str()).collect();
-        code.into_iter().try_for_each(|name| self.hide(name, "unread", blobs))?;
+        let mut code = measured.of("unmeasured_files").iter().filter(|item| is_code(&item.file));
+        code.try_for_each(|item| self.hide(&item.file, "unread", blobs))?;
         unread.iter().try_for_each(|(name, why)| self.hide(name, why, blobs))?;
         // The files of a submodule are in another repository. In `blobs` it has its commit only in `.github/`.
         let modules = blobs.iter().filter(|(_, blob)| blob.starts_with("160000")).map(|(name, _)| *name);
@@ -603,11 +629,13 @@ impl Found {
             }
         }
         let files = &*files;
+        let listed = manifest::listed(files, &self.budget)?;
         let mut deps = Deps::default();
         for file in files {
             self.in_file(
                 file,
                 blobs.get(file.name.as_str()).copied().unwrap_or_default(),
+                listed.get(&file.name),
                 &mut deps,
                 &mut measured.pins,
             )?;
@@ -697,9 +725,7 @@ pub(crate) fn find(
         // What was found so far stays. Nobody has seen the rest, so any other entry in the index is another item.
         (measured.copies, measured.copied_files, measured.is_cut) = (Vec::new(), Vec::new(), true);
         let all = hash(blobs);
-        let item = Item::at(CHECKOUT, 0, TOO_MUCH);
-        let key = format!("{} {all:016x}", item.key);
-        let item = Item { shown: Some(item.key), key, ..item };
+        let item = Item::at(CHECKOUT, 0, TOO_MUCH).keyed(&format!("{TOO_MUCH} {all:016x}"));
         found.items.entry("unmeasured_files").or_default().push(item);
     }
     found.items.values_mut().for_each(|found| found.sort());

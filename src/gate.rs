@@ -6,10 +6,10 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use crate::{
-    CHECKOUT, GATED, Item, Measured, Result, Tools,
+    CHECKOUT, GATED, Item, Measured, Result, Tools, both,
     copies::{self, Copy, Row},
     git,
-    manifest::Pin,
+    manifest::{GATE, Pin},
     measure, printable,
 };
 
@@ -19,6 +19,7 @@ const COPIES: &str = "duplicate_lines";
 /// All full commits, and all other references. No name of a tag or a branch has a blank.
 const COMMIT: &str = "a commit";
 const LOOSE: &str = "no commit";
+re!(VISIBLE, r"[^\p{Default_Ignorable_Code_Point}\p{Cc}\s\x{2800}]");
 pattern!(VERSION, r"^v?\d+(?:\.\d+)*$");
 pattern!(NUMBER, r"\d+");
 const MAX_ANNOTATIONS: usize = 10;
@@ -86,6 +87,30 @@ fn new_copies(head: &Measured, base: &Measured) -> HashSet<(usize, usize)> {
     copies::places(head.copies.iter().filter(made))
 }
 
+/// The oldest and the newest version that the comments of each file name for the gate itself. What is no number counts as 0,
+/// and a comment without a true version as an empty one.
+fn gate_versions<'a>(side: &'a Measured, folder: &str) -> HashMap<&'a str, (Vec<u64>, Vec<u64>)> {
+    let digits = |part: &str| part.split(|c: char| !c.is_ascii_digit()).next().and_then(|part| part.parse().ok());
+    let read = |version: &String| version.split('.').map(|part| digits(part).unwrap_or_default()).collect::<Vec<u64>>();
+    let mut found: HashMap<&str, Vec<Vec<u64>>> = HashMap::new();
+    for pin in side.pins.iter().filter(|pin| pin.action == GATE) {
+        let version = pin.versions.iter().filter(|_| !is_false(pin, folder)).map(read).max().unwrap_or_default();
+        found.entry(&pin.file).or_default().push(version);
+    }
+    let ends = |mut all: Vec<Vec<u64>>| {
+        all.sort_unstable();
+        (all.first().cloned().unwrap_or_default(), all.pop().unwrap_or_default())
+    };
+    found.into_iter().map(|(file, all)| (file, ends(all))).collect()
+}
+
+/// Whether this is the pin of the version that runs and its comment names another one: then it says nothing. The runner holds
+/// an action in a folder with the name of its commit.
+fn is_false(pin: &Pin, folder: &str) -> bool {
+    let is_own = |version: &String| concat!(env!("CARGO_PKG_VERSION"), ".").starts_with(&format!("{version}."));
+    pin.action == GATE && folder.ends_with(&*pin.reference) && !pin.versions.iter().all(is_own)
+}
+
 /// The known actions that are at another commit while the comment still names an old version or lost it, and those that were
 /// at a commit and now follow a tag or a branch.
 fn moved<'a>(base: &Measured, head: &'a Measured) -> Vec<&'a Item> {
@@ -127,7 +152,7 @@ fn moved<'a>(base: &Measured, head: &'a Measured) -> Vec<&'a Item> {
         }
     };
     // One place can name the version for all.
-    let new = head.pins.iter().filter(|pin| !pin.versions.is_empty() && !is_old(pin));
+    let new = head.pins.iter().filter(|pin| !pin.versions.is_empty() && !is_false(pin, &head.folder) && !is_old(pin));
     let new: HashSet<(&str, &str)> = new.map(|pin| (&*pin.action, &*pin.reference)).collect();
     let is_moved = |pin: &&Pin| {
         let at = (&*pin.action, &*pin.reference);
@@ -142,7 +167,11 @@ fn moved<'a>(base: &Measured, head: &'a Measured) -> Vec<&'a Item> {
         let is_lost = || more(COMMIT, file) < 0 || (more(COMMIT, "") < 0 && more(LOOSE, file) > 0);
         pinned.contains(at.0) && more(at.1, file) > 0 && (is_lost() || is_new())
     };
-    head.pins.iter().filter(is_moved).map(|pin| &pin.item).collect()
+    let (old, new) = (gate_versions(base, &head.folder), gate_versions(head, &head.folder));
+    let is_lower =
+        |file: &str| old.get(file).zip(new.get(file)).is_some_and(|(old, new)| new.0 < old.0 || new.1 < old.1);
+    let lower = head.pins.iter().filter_map(|pin| pin.lower.as_deref()).filter(|item| is_lower(&item.file));
+    head.pins.iter().filter(is_moved).map(|pin| &pin.item).chain(lower).collect()
 }
 
 /// What `head` has beside the floor and `base` has not, and for the gate what is gone. This decides alone: what the floor
@@ -171,13 +200,15 @@ fn additions<'a>(base: &'a Measured, head: &'a Measured, metric: &str) -> (Vec<&
         new.extend(minus(plain(head), plain(base), Item::identity));
     }
     // An item with a line is a job name, and one that goes hides nothing.
-    let gone = minus(of(base), of(head), Item::identity).into_iter().filter(|item| item.line == 0);
-    // Nobody can say what went from a base that was not read to its end, so each change of it counts.
-    let unread = |side: &'a Measured| side.more.get("unmeasured_files").map_or(&[][..], Vec::as_slice);
-    let unread = minus(unread(base), unread(head), Item::identity)
-        .into_iter()
-        .filter(|item| base.is_cut && item.file == CHECKOUT);
-    (new, if metric == FROZEN { gone.chain(unread).collect() } else { Vec::new() })
+    let mut gone = minus(of(base), of(head), Item::identity);
+    gone.retain(|item| metric == FROZEN && item.line == 0);
+    if metric == FROZEN && base.is_cut {
+        // Nobody can say what went from a base that was not read to its end, so each change of it counts.
+        let unread = |side: &'a Measured| side.more.get("unmeasured_files").map_or(&[][..], Vec::as_slice);
+        let unread = minus(unread(base), unread(head), Item::identity);
+        gone.extend(unread.into_iter().filter(|item| item.file == CHECKOUT));
+    }
+    (new, gone)
 }
 
 /// The start of a very long text.
@@ -209,23 +240,20 @@ pub fn compare(base: &Measured, head: &Measured, allowed: &BTreeSet<String>, gat
     let mut report = "| metric | base | head | change | verdict |\n| --- | --- | --- | --- | --- |\n".to_owned();
     // The last field is how many items the line stands for.
     let mut listed: Vec<(&str, &str, String, usize)> = Vec::new();
-    let mut verdict = Verdict { report: String::new(), summary: String::new(), ok: true, new: Vec::new() };
+    let (mut ok, mut named) = (true, Vec::new());
     let row = |metric: &str, before: usize, after: usize, word: &str| {
         format!("| {metric} | {before} | {after} | {:+} | {word} |\n", after.cast_signed() - before.cast_signed())
     };
     for &metric in gated {
         let (before, after) = (base.of(metric), head.of(metric));
-        let added = minus(after, before, Item::identity);
-        let removed = if metric == FROZEN { minus(before, after, Item::identity) } else { Vec::new() };
-        let floor = after.len() > before.len() || (metric == FROZEN && !(added.is_empty() && removed.is_empty()));
-        let (mut added, mut removed) = if floor { (added, removed) } else { (Vec::new(), Vec::new()) };
-        // An item of both lists is shown once.
+        let frozen = metric == FROZEN;
+        // More items than before always leave one that is new.
+        let added =
+            if frozen || after.len() > before.len() { minus(after, before, Item::identity) } else { Vec::new() };
+        let removed = if frozen { minus(before, after, Item::identity) } else { Vec::new() };
         let beside = additions(base, head, metric);
-        for (ours, theirs) in [(&mut added, beside.0), (&mut removed, beside.1)] {
-            let shown: BTreeSet<(&str, usize)> = ours.iter().map(|item| (item.text(), item.line)).collect();
-            ours.extend(theirs.into_iter().filter(|item| !shown.contains(&(item.text(), item.line))));
-        }
-        let worse = floor || !(added.is_empty() && removed.is_empty());
+        let (added, removed) = (both(added, beside.0), both(removed, beside.1));
+        let worse = !(added.is_empty() && removed.is_empty());
         let (before, after) = (base.all(metric).len(), head.all(metric).len());
         let word = match (worse, allowed.contains(metric)) {
             (true, true) => "allowed by trailer",
@@ -234,7 +262,7 @@ pub fn compare(base: &Measured, head: &Measured, allowed: &BTreeSet<String>, gat
             (false, _) => "ok",
         };
         report += &row(metric, before, after, word);
-        verdict.ok &= !worse || allowed.contains(metric);
+        ok &= !worse || allowed.contains(metric);
         let new = added.iter().map(|item| ("", item.text()));
         let all = new.chain(removed.iter().map(|item| ("removed ", item.text())));
         listed.extend(all.take(MAX_ITEMS).map(|(word, text)| (metric, word, cut(text), 1)));
@@ -242,7 +270,7 @@ pub fn compare(base: &Measured, head: &Measured, allowed: &BTreeSet<String>, gat
         if rest > 0 {
             listed.push((metric, "", format!("and {rest} more"), rest));
         }
-        verdict.new.extend(added.into_iter().take(MAX_ITEMS).map(|item| (metric, item.clone())));
+        named.extend(added.into_iter().take(MAX_ITEMS).map(|item| (metric, item.clone())));
     }
     report += &row("logic_lines", base.logic_lines, head.logic_lines, "report only");
     let page = |text: fn(&str) -> String| {
@@ -259,13 +287,12 @@ pub fn compare(base: &Measured, head: &Measured, allowed: &BTreeSet<String>, gat
             }
             page += &line;
         }
-        if !verdict.ok {
+        if !ok {
             page += "\nRemove the new items, or add a `Slopgate-Allow: <metric> <reason>` trailer to a commit.\n";
         }
         page
     };
-    (verdict.report, verdict.summary) = (page(str::to_owned), page(quoted));
-    verdict
+    Verdict { report: page(str::to_owned), summary: page(quoted), ok, new: named }
 }
 
 /// The metrics that the `Slopgate-Allow` trailers of `span` allow, and whether a trailer had no reason.
@@ -275,10 +302,12 @@ fn allowed_by_trailers(root: &Path, span: &str) -> Result<(BTreeSet<String>, boo
     for line in git(root, &["log", "--format=%(trailers:key=Slopgate-Allow,valueonly)", span, "--"])?.lines() {
         // The metrics come first, with a comma between them, then the reason.
         let (mut metrics, mut listing, mut reason) = (Vec::new(), true, false);
-        for word in line.to_lowercase().split_whitespace() {
+        let line = line.to_lowercase();
+        let mut words = line.split_whitespace();
+        while let Some(word) = words.next() {
             let names: Vec<&str> = word.split(',').filter(|name| !name.is_empty()).collect();
             if !listing || !names.iter().all(|name| GATED.contains(name)) {
-                reason = true;
+                reason = VISIBLE.is_match(word) || words.any(|word| VISIBLE.is_match(word));
                 break;
             }
             metrics.extend(names.into_iter().map(str::to_owned));
@@ -316,8 +345,8 @@ impl Drop for Worktree<'_> {
 /// Measure the base and the head with the same analysers: one that fails on either side is left out of both.
 fn measure_both(root: &Path, base: &Path, mut tools: Tools) -> Result<(Measured, Measured, Vec<&'static str>)> {
     let mut left_out = Vec::new();
-    // Each pass drops at least one of the two analysers, so the third pass has none left to fail.
-    for _ in 0..3 {
+    // Each pass drops at least one of the analysers, so one pass has none left to fail.
+    loop {
         let (before, after) = (measure(base, &tools)?, measure(root, &tools)?);
         let mut failed: Vec<&'static str> = before.failed_tools.iter().chain(&after.failed_tools).copied().collect();
         failed.sort_unstable();
@@ -335,7 +364,6 @@ fn measure_both(root: &Path, base: &Path, mut tools: Tools) -> Result<(Measured,
         tools = tools.without(&failed);
         left_out.extend(failed);
     }
-    Err(format!("the analysers {left_out:?} still fail after they were left out").into())
 }
 
 /// An error in one line, in which the runner finds no command. git repeats names and texts of the pull request in it.
@@ -383,8 +411,9 @@ pub fn ci(root: &Path) -> Result<u8> {
             return Ok(2);
         }
         let worktree = Worktree::add(root, &base_sha)?;
-        let (mut base, head, left_out) = measure_both(root, &worktree.path, Tools::from_env())?;
+        let (mut base, mut head, left_out) = measure_both(root, &worktree.path, Tools::from_env())?;
         base.follow(&renames(root, &base_sha, "HEAD"));
+        env("GITHUB_ACTION_PATH").trim_end_matches('/').clone_into(&mut head.folder);
         for tool in left_out {
             notes.push(format!("Note: `{tool}` could not run, so its language was matched by name."));
         }

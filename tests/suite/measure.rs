@@ -701,14 +701,52 @@ fn a_manifest_that_the_archive_rewrites_is_counted() {
             ("ci/setup/requirements.txt", "a # $Format:%n evil$\n"),
             ("plain/action.yml", "steps:\n  - run: x\n"),
             ("version.py", "commit = \"$Format:%H$\"\n"),
+            ("tools/run.sh", "echo # $Format:%B$\n"),
+            ("tools/run.bash", "echo # $Format:%B$\n"),
+            ("tools/plain.sh", "echo\n"),
+            (".github/actions/a/run.py", "x = 1  # $Format:%B$\n"),
         ]
     };
     let head = measured(&files("* export-subst\n"));
-    let expected = ["ci/setup/action.yml: cannot be read", "ci/setup/requirements.txt: cannot be read"];
-    assert_eq!(keys(&head, "unmeasured_files"), expected);
+    let expected = [
+        ".github/actions/a/run.py",
+        "ci/setup/action.yml",
+        "ci/setup/requirements.txt",
+        "tools/run.bash",
+        "tools/run.sh",
+    ];
+    assert_eq!(keys(&head, "unmeasured_files"), expected.map(|name| format!("{name}: cannot be read")));
     // The rest of the text is still read, and without the attribute git changes nothing.
     assert_eq!(keys(&head, "dependencies"), ["ci/setup/requirements.txt: pip:a"]);
     assert_eq!(keys(&measured(&files("* -export-subst\n")), "unmeasured_files"), [] as [&str; 0]);
+}
+
+#[test]
+fn a_pointer_of_git_lfs_in_place_of_a_file_that_is_read_is_counted() {
+    let pointer =
+        |oid: &str| format!("version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize 9\n", oid.repeat(64));
+    for name in [
+        "run.sh",
+        "tests/test_a.py",
+        "go.mod",
+        "go.work",
+        "package.json",
+        ".github/actions/a/helper",
+        ".github/tests/a.pl",
+    ] {
+        let sides = ["x\n", &pointer("a"), &pointer("b"), &format!("\u{a0}\n{}", pointer("a"))]
+            .map(|text| measured(&[(name, text)]));
+        let [plain, one, two, blank] = &sides;
+        for (base, head) in [(plain, one), (one, two), (plain, blank)] {
+            assert!(failing(base, head).contains(&"unmeasured_files"), "{name}");
+        }
+        assert_eq!(failing(one, one), [""; 0], "{name}");
+    }
+    let (plain, one) = (measured(&[("a.json", "{}\n"), ("a.png", "x\n")]), pointer("a"));
+    assert_eq!(failing(&plain, &measured(&[("a.json", &one), ("a.png", &one)])), [""; 0], "data");
+    // Git LFS reads no pointer that is longer.
+    let late = format!("{}{one}", "\n".repeat(1024));
+    assert_eq!(keys(&measured(&[("a.sh", &late)]), "unmeasured_files"), [""; 0]);
 }
 
 #[test]
@@ -916,4 +954,58 @@ fn each_edit_of_the_addresses_of_submodules_counts_and_nothing_reads_them() {
         repo.git(&["add", ".gitmodules"]);
         assert_eq!(failing(&base, &repo.measure()), ["unmeasured_files"], "{text}");
     }
+}
+
+#[test]
+fn an_unreadable_file_has_a_mark_where_version_2_5_0_reads_none() {
+    let long = "x".repeat(4096);
+    let format = "$Format:%B$\n";
+    let pointer = format!("version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize 9\n", "a".repeat(64));
+    let big = "// a line\n".repeat(120_000);
+    for (name, text, is_new) in [
+        (".github/a.yml", format, true),
+        (".github/workflows/a.yml", format, false),
+        ("a.sh", format, true),
+        ("go.mod", format, false),
+        ("go.work", &long, true),
+        ("a.sh", &long, false),
+        ("a.sh", &pointer, true),
+        ("go.work", &big, true),
+        ("a.go", &big, false),
+        (".github/tests/a.pl", &big, false),
+        (".github/tests/go.work", &big, false),
+    ] {
+        let head = measured(&[(".gitattributes", "* export-subst\n"), (name, text)]);
+        let items = &head.more["unmeasured_files"];
+        assert_eq!(items.len(), 1, "{name}");
+        assert_eq!((items[0].key.ends_with('\n'), items[0].is_old), (is_new, !is_new), "{name}");
+        assert!(!items[0].text().ends_with('\n'));
+    }
+}
+
+#[test]
+fn a_hash_or_a_date_in_an_archive_hides_nothing_in_a_script() {
+    let count = |name: &str, text: &str| {
+        measured(&[(".gitattributes", "* export-subst\n"), (name, text)])
+            .more
+            .get("unmeasured_files")
+            .map_or(0, Vec::len)
+    };
+    for (text, expected) in [
+        ("A='$Format:%H$'", 0),
+        ("A='$Format:%h %ci, %at_%cd$'\nB=$Format:%T$", 0),
+        ("A='$Format:%H$'\nB='$Format:%D$'", 1),
+        ("A='$Format:%s$'", 1),
+        ("A='$Format:%an$'", 1),
+        ("A='$Format:%(describe)$'", 1),
+        ("A='$Format:%h%n$'", 1),
+        ("A='$Format:%h a$'", 1),
+        ("A='$Format:%h\n%h$'", 1),
+        ("A='$Format:%h", 1),
+    ] {
+        assert_eq!(count("a.sh", text), expected, "{text}");
+    }
+    // An action and a manifest are read from the archive.
+    assert_eq!(count(".github/a.yml", "a: $Format:%H$\n"), 1);
+    assert_eq!(count(".github/a.sh", "A='$Format:%H$'\n"), 1);
 }
